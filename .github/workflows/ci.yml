@@ -5,6 +5,12 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Publicar en Docker Hub esta versión ya etiquetada (4.1.5). Vacío: solo tests'
+        type: string
+        default: ''
 
 jobs:
   test:
@@ -72,3 +78,46 @@ jobs:
           echo "$output"
           echo "$output" | grep -q "Ignoring AUTO_SEND"
           echo "$output" | grep -q "TELEGRAM_TOKEN"
+
+  # Publica la imagen en Docker Hub al pushear un tag v*, o a mano con
+  # workflow_dispatch indicando una versión ya etiquetada (para republicar
+  # una release cuya imagen no salió). El Dockerfile descarga el zip del
+  # tag, así que la versión indicada tiene que existir como tag v<versión>.
+  # Requiere los secrets DOCKERHUB_USERNAME y DOCKERHUB_TOKEN en el repo.
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.version != ''
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Versión a publicar
+        id: version
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            echo "value=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Construir y publicar en Docker Hub
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            VERSION=${{ steps.version.outputs.value }}
+          tags: |
+            dgongut/dropbot:latest
+            dgongut/dropbot:${{ steps.version.outputs.value }}

@@ -2,23 +2,23 @@
 
 Cada test monta su propio árbol de carpetas en `tmp_path` y abre la general
 como lo haría el botón de una carpeta (`fm:o:<id>`). Se comprueba lo que vería el
-usuario: los mensajes enviados, su texto ya interpretado como Markdown por
-Telethon, y los botones con su `callback_data`.
+usuario: los mensajes enviados y los botones con su `callback_data`.
 """
 
 import os
 import threading
 
 import pytest
-from telethon.extensions import markdown
 
 import config
 import settings
+from state import register_manage_action
+from utils.buttons import OpenedRow
 from button_data import button_data
-from conftest import _patch_messaging
+from conftest import _patch_messaging, shown_text
 
-TELEGRAM_TEXT_LIMIT = 4096
 CALLBACK_DATA_LIMIT = 64
+PAGE_SIZE = 10
 KINDS = ("audio", "video", "photo", "torrent", "ebook", "url_video", "url_audio")
 
 
@@ -36,16 +36,6 @@ def _payloads_of(kwargs):
 
 def _labels_of(kwargs):
     return [button.text for row in _rows(kwargs) for button in row]
-
-
-def _plain(text):
-    """El texto tal como lo verá el usuario, después de interpretar el Markdown."""
-    return markdown.parse(text)[0]
-
-
-def _utf16_len(text):
-    """Telegram cuenta la longitud de un mensaje en unidades UTF-16."""
-    return len(text.encode("utf-16-le")) // 2
 
 
 def _write(path, size=10):
@@ -91,14 +81,15 @@ def manage(quiet_manage, sent_messages, monkeypatch):
     """`handlers.manage` con el estado compartido limpio antes y después, y
     los envíos del explorador (handlers/files.py) capturados con los suyos."""
     from handlers import files
+    from state import manage_trails
+
     _patch_messaging(files, sent_messages, monkeypatch)
-    for state in (quiet_manage.pending_file_actions, quiet_manage.pending_renames,
-                  quiet_manage.manage_trails):
-        state.clear()
+    registries = (quiet_manage.pending_file_actions, quiet_manage.pending_renames, manage_trails)
+    for registry in registries:
+        registry.clear()
     yield quiet_manage
-    for state in (quiet_manage.pending_file_actions, quiet_manage.pending_renames,
-                  quiet_manage.manage_trails):
-        state.clear()
+    for registry in registries:
+        registry.clear()
 
 
 @pytest.fixture
@@ -132,7 +123,7 @@ def folders(manage, tmp_path, monkeypatch):
 def _open(manage, make_event, run_async, path, page=b""):
     """Abre `path` en el explorador, como el botón de esa carpeta."""
     from handlers import files
-    file_id = manage.register_manage_action(path).encode()
+    file_id = register_manage_action(path).encode()
     data = b"o:" + file_id + (b":" + page if page else b"")
     run_async(files.handle_files_callback(make_event(groups=(data,))))
 
@@ -144,7 +135,7 @@ def _manage(manage, make_event, run_async, category=b"all"):
 
 def _page_buttons(manage, payloads):
     """Las páginas a las que llevan los botones de página de la carpeta general."""
-    prefix = b"fm:o:" + manage.register_manage_action(config.DOWNLOAD_PATH).encode() + b":"
+    prefix = b"fm:o:" + register_manage_action(config.DOWNLOAD_PATH).encode() + b":"
     return [int(p[len(prefix):]) for p in payloads if p.startswith(prefix)]
 
 
@@ -186,17 +177,15 @@ class TestCarpeta:
         [(text, kwargs)] = _sent(sent_messages)
         rows = _rows(kwargs)
         # Un fichero abre sus acciones; una carpeta se abre (fm:o)
-        file_rows = [row for row in rows if row[0].text[0].isdigit()]
-        labels = [row[0].text for row in file_rows]
-        # Número, icono, nombre y lo que ocupa
-        assert [label.split(" ", 2)[2].split(" · ")[0] for label in labels] == ["Alfa.mkv", "Carpeta", "medio.mkv", "zeta.mkv"]
-        assert labels[0].startswith("1. ") and labels[1].startswith("2. 📁 Carpeta · ")
-        assert all(" · " in label and label.endswith(" B") for label in labels)
-        assert [button_data(row[0]).split(b":")[0] for row in file_rows] == [b"fileact", b"fm", b"fileact", b"fileact"]
+        file_rows = [row for row in rows if isinstance(row, OpenedRow)]
+        # Icono, nombre y lo que ocupa, con las carpetas las primeras
+        assert [row[0].text for row in file_rows] == [
+            "📁 Carpeta · 0 B", "🎬 Alfa.mkv · 10 B", "🎬 medio.mkv · 10 B", "🎬 zeta.mkv · 10 B"]
+        assert [button_data(row[0]).split(b":")[0] for row in file_rows] == [b"fm", b"fileact", b"fileact", b"fileact"]
         resolved = [manage.pending_file_actions[button_data(row[0]).rsplit(b":", 1)[1].decode()]
                     for row in file_rows]
-        assert resolved == [os.path.join(paths["base"], name) for name in ("Alfa.mkv", "Carpeta", "medio.mkv", "zeta.mkv")]
-        assert manage.get_text("total_files_folders_space", 3, 1, "30.00 B") in text
+        assert resolved == [os.path.join(paths["base"], name) for name in ("Carpeta", "Alfa.mkv", "medio.mkv", "zeta.mkv")]
+        assert "📁 1 carpeta · 📄 3 archivos · 💾 30 B" in text
 
     def test_otro_listado_no_cambia_a_que_fichero_apunta_un_boton(
         self, manage, folders, sent_messages, make_event, run_async
@@ -237,7 +226,7 @@ class TestCarpeta:
         # Los dos ficheros y la propia carpeta
         assert len(manage.pending_file_actions) == 3
 
-    def test_sin_carpetas_el_total_solo_cuenta_ficheros(
+    def test_un_solo_fichero_se_cuenta_en_singular(
         self, manage, folders, sent_messages, make_event, run_async
     ):
         paths = folders()
@@ -246,7 +235,7 @@ class TestCarpeta:
         _manage(manage, make_event, run_async)
 
         [(text, _)] = _sent(sent_messages)
-        assert manage.get_text("total_files_space", 1, "2.00 KB") in text
+        assert "📁 0 carpetas · 📄 1 archivo · 💾 2.00 KB" in text
 
     def test_un_listado_largo_va_por_paginas(
         self, manage, folders, sent_messages, make_event, run_async
@@ -261,29 +250,27 @@ class TestCarpeta:
 
         [(text, kwargs)] = _sent(sent_messages)
         payloads = _payloads_of(kwargs)
-        assert sum(1 for p in payloads if p.startswith(b"fileact:")) == manage.MANAGE_PAGE_SIZE
-        assert manage.get_text("total_files_folders_space", 85, 1, "850.00 B") in text
-        # 86 elementos de 20 en 20: cinco páginas, y de la primera solo se avanza
-        assert "1/5" in _labels_of(kwargs)
+        assert sum(isinstance(row, OpenedRow) for row in _rows(kwargs)) == PAGE_SIZE
+        assert "📁 1 carpeta · 📄 85 archivos\n💾 850 B · Página 1 de 9" in text
+        # 86 elementos de 10 en 10: nueve páginas, y de la primera solo se avanza
+        assert "1/9" in _labels_of(kwargs)
         assert _page_buttons(manage, payloads) == [1]
         # Telegram no admite más de 100 botones por mensaje
         assert len(payloads) <= 100
 
-    def test_cada_pagina_enseña_los_suyos_y_sigue_la_numeracion(
+    def test_cada_pagina_enseña_los_suyos(
         self, manage, folders, sent_messages, make_event, run_async
     ):
         paths = folders()
         for i in range(45):
             _write(os.path.join(paths["base"], f"f{i:02d}.txt"))
 
-        _manage(manage, make_event, run_async, category=b"all:2")
+        _manage(manage, make_event, run_async, category=b"all:4")
 
         [(_, kwargs)] = _sent(sent_messages)
-        labels = [label for label in _labels_of(kwargs) if label[0].isdigit() and ". " in label]
-        assert [label.split(" ", 2)[2].split(" · ")[0] for label in labels] == [f"f{i:02d}.txt" for i in range(40, 45)]
-        assert labels[0].startswith("41. ")
-        assert "3/3" in _labels_of(kwargs)
-        assert _page_buttons(manage, _payloads_of(kwargs)) == [1]
+        assert [row.name for row in _rows(kwargs) if isinstance(row, OpenedRow)] == [f"f{i:02d}.txt" for i in range(40, 45)]
+        assert "5/5" in _labels_of(kwargs)
+        assert _page_buttons(manage, _payloads_of(kwargs)) == [3]
 
     def test_una_pagina_que_ya_no_existe_enseña_la_ultima(
         self, manage, folders, sent_messages, make_event, run_async
@@ -301,16 +288,16 @@ class TestCarpeta:
         self, manage, folders, sent_messages, make_event, run_async
     ):
         paths = folders()
-        for i in range(manage.MANAGE_PAGE_SIZE):
+        for i in range(PAGE_SIZE):
             _write(os.path.join(paths["base"], f"f{i:02d}.txt"))
 
         _manage(manage, make_event, run_async)
 
         [(_, kwargs)] = _sent(sent_messages)
         payloads = _payloads_of(kwargs)
-        assert sum(1 for p in payloads if p.startswith(b"fileact:")) == manage.MANAGE_PAGE_SIZE
+        assert sum(1 for p in payloads if p.startswith(b"fileact:")) == PAGE_SIZE
         assert _page_buttons(manage, payloads) == []
-        assert b"fm:ma:" + manage.register_manage_action(paths["base"]).encode() in payloads
+        assert b"fm:ma:" + register_manage_action(paths["base"]).encode() in payloads
 
     def test_la_etiqueta_recorta_los_nombres_largos(
         self, manage, folders, sent_messages, make_event, run_async
@@ -322,8 +309,7 @@ class TestCarpeta:
 
         [(_, kwargs)] = _sent(sent_messages)
         label = _labels_of(kwargs)[0]
-        # Más corto que antes, para que quepa el tamaño detrás
-        assert ("a" * 22 + "... · ") in label and "a" * 23 not in label
+        assert label == "🎬 " + "a" * 34 + "… · 10 B"
 
     def test_los_callbacks_caben_con_nombres_largos_y_unicode(
         self, manage, folders, sent_messages, make_event, run_async
@@ -340,7 +326,8 @@ class TestCarpeta:
         [(_, kwargs)] = _sent(sent_messages)
         payloads = _payloads_of(kwargs)
         assert sum(1 for p in payloads if p.startswith(b"fileact:")) == 4
-        assert sum(1 for p in payloads if p.startswith(b"fm:o:")) == 1
+        assert sum(isinstance(row, OpenedRow) and p.startswith(b"fm:o:")
+                   for row in _rows(kwargs) for p in map(button_data, row)) == 1
         for payload in payloads:
             assert len(payload) <= CALLBACK_DATA_LIMIT, payload
 
@@ -373,7 +360,9 @@ class TestCarpeta:
         monkeypatch.setattr(manage.os, "listdir", denied)
         _manage(manage, make_event, run_async)
 
-        assert [text for text, _ in _sent(sent_messages)] == [manage.get_text("error_manage_files")]
+        [(text, kwargs)] = _sent(sent_messages)
+        assert manage.get_text("error_manage_files") in text
+        assert _payloads_of(kwargs) == [b"home:main", b"close"], "y no deja el mensaje sin salida"
 
     def test_un_no_admin_no_ve_nada(self, manage, folders, sent_messages, run_async):
         from handlers import files
@@ -414,7 +403,7 @@ class TestEnUnForo:
         paths = folders()
         for i in range(count):
             _write(os.path.join(paths["base"], f"f{i:03d}.txt"))
-        file_id = manage.register_manage_action(paths["base"]).encode()
+        file_id = register_manage_action(paths["base"]).encode()
 
         run_async(files.handle_files_callback(forum_callback((b"o:" + file_id,))))
 
@@ -436,8 +425,7 @@ class TestRobustez:
         _manage(manage, make_event, run_async)
 
         [(text, kwargs)] = _sent(sent_messages)
-        labels = [label for label in _labels_of(kwargs) if label[0].isdigit()]
-        assert len(labels) == 1 and "bueno.txt · " in labels[0]
+        assert [row.name for row in _rows(kwargs) if isinstance(row, OpenedRow)] == ["bueno.txt"]
 
     def test_un_fichero_con_thumb_jpg_en_el_nombre_se_lista(
         self, manage, folders, sent_messages, make_event, run_async
@@ -453,9 +441,8 @@ class TestRobustez:
         _manage(manage, make_event, run_async)
 
         [(text, kwargs)] = _sent(sent_messages)
-        shown = " ".join(label for label in _labels_of(kwargs) if label[0].isdigit())
-        assert all(name[:22] in shown for name in names), shown
-        assert manage.get_text("total_files_space", 2, "20.00 B") in text
+        assert {row.name for row in _rows(kwargs) if isinstance(row, OpenedRow)} == set(names)
+        assert "📄 2 archivos · 💾 20 B" in text
 
     def test_el_tamano_de_las_carpetas_se_calcula_fuera_del_event_loop(
         self, manage, folders, sent_messages, make_event, run_async, monkeypatch
@@ -465,18 +452,18 @@ class TestRobustez:
         paths = folders()
         _write(os.path.join(paths["base"], "Serie", "cap1.mkv"))
         threads = []
-        real_size = manage.get_directory_size
+        real_size = manage.fileops.tree_size
 
-        def get_directory_size(path):
+        def tree_size(path):
             threads.append(threading.get_ident())
             return real_size(path)
 
-        monkeypatch.setattr(manage, "get_directory_size", get_directory_size)
+        monkeypatch.setattr(manage.fileops, "tree_size", tree_size)
         _manage(manage, make_event, run_async)
 
         assert threads and threading.get_ident() not in threads
         [(text, _)] = _sent(sent_messages)
-        assert manage.get_text("total_files_folders_space", 0, 1, "10.00 B") in text
+        assert "📁 1 carpeta · 📄 0 archivos · 💾 10 B" in shown_text(text)
 
     def test_el_log_cuenta_lo_que_hay_sin_volcar_los_nombres(
         self, manage, folders, make_event, run_async, monkeypatch

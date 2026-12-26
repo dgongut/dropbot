@@ -10,7 +10,7 @@ import config
 import folders
 import settings
 from button_data import button_data
-from conftest import ButtonPress, TextMessage, buttons_of
+from conftest import ButtonPress, TextMessage, buttons_of, shown_text
 
 CALLBACK_DATA_LIMIT = 64
 
@@ -28,7 +28,9 @@ def press(library, run_async):
     handlers = {b"pk": library.picker.handle_picker, b"fm": library.files.handle_files_callback,
                 b"arr": library.arrivals.handle_arrival_callback, b"cfg": library.settings.handle_settings_callback,
                 b"fileact": library.manage.handle_file_action, b"rename": library.manage.handle_rename_file,
-                b"home": library.home.handle_home}
+                b"home": library.home.handle_home, b"goto": library.pages.handle_goto,
+                b"noop": library.pages.handle_noop, b"delete": library.manage.handle_delete_file,
+                b"confirmdelete": library.manage.handle_confirm_delete}
 
     def do(data, **kwargs):
         event = ButtonPress(data, **kwargs)
@@ -63,6 +65,16 @@ def _last(sent_messages):
     return sent_messages[-1][1]
 
 
+def _back(library, sent_messages):
+    """A dónde lleva el «Volver» del último mensaje."""
+    return [data for text, data in buttons_of(sent_messages) if text == library.manage.get_text("button_back")]
+
+
+def _up(library, sent_messages):
+    """A dónde lleva la fila «..»."""
+    return [data for text, data in buttons_of(sent_messages) if text.startswith("📁 .. (")]
+
+
 def _register(library, path):
     return library.state.register_manage_action(path).encode()
 
@@ -72,50 +84,117 @@ class TestSelector:
         async def on_choose(event, picker, path):
             chosen.append(path)
 
-        async def on_cancel(event, picker):
+        async def on_leave(event, picker):
             chosen.append(None)
 
-        library.picker.register("test", on_choose, on_cancel)
+        library.picker.register("test", on_choose, on_leave)
         picker_id = library.picker.open_picker("test", "¿Dónde?", **kwargs)
         run_async(library.picker.show(ButtonPress(b"x:1"), picker_id))
         return picker_id
 
     def test_ofrece_las_favoritas_y_las_de_descarga(self, library, run_async, sent_messages):
         folders.add_favorite(os.path.join(library.media, "Series"))
+        show = os.path.join(library.video, "Mad Men")
+        os.makedirs(show)
 
-        self._open(library, run_async, [], suggested=[os.path.join(library.video, "Mad Men")])
+        self._open(library, run_async, [], suggested=[show])
 
         labels = [text for text, _ in buttons_of(sent_messages)]
         assert [label[0] for label in labels[:4]] == ["✨", "⭐", "📂", "📂"]
         assert all(len(data) <= CALLBACK_DATA_LIMIT for _, data in buttons_of(sent_messages))
 
-    def test_se_entra_se_baja_se_sube_y_se_elige(self, library, run_async, sent_messages, tap):
+    def test_tocar_una_conocida_la_elige(self, library, run_async, tap):
+        """Como en Torrent-Controller-Bot: antes había que entrar en ella y elegirla."""
+        chosen = []
+        self._open(library, run_async, chosen)
+
+        tap(os.path.basename(library.video)[-10:])
+
+        assert chosen == [library.video] and library.state.pickers == {}
+
+    def test_una_propuesta_que_aun_no_existe_lo_dice_y_se_crea_al_elegirla(self, library, run_async, tap):
+        season = os.path.join(library.video, "Mad Men", "T2")
+        chosen = []
+        self._open(library, run_async, chosen, suggested=[season])
+
+        tap(library.picker.get_text("picker_new_folder", "").strip())
+
+        assert chosen == [season] and os.path.isdir(season)
+
+    def test_un_doble_toque_elige_una_vez_y_no_dice_nada_mas(
+        self, library, run_async, press, sent_messages, monkeypatch
+    ):
+        answers = []
+
+        async def answer(event, *args, **kwargs):
+            answers.append(args)
+
+        monkeypatch.setattr(library.picker, "safe_answer", answer)
+        chosen = []
+        self._open(library, run_async, chosen)
+        data = buttons_of(sent_messages)[0][1]
+
+        press(data)
+        press(data)
+
+        assert len(chosen) == 1
+        assert answers == [(), ()], "el segundo toque no puede decir que ha caducado"
+
+    def test_se_busca_por_las_subcarpetas_y_se_elige(self, library, run_async, sent_messages, tap):
         os.makedirs(os.path.join(library.base, "Series", "Mad Men"))
         chosen = []
         self._open(library, run_async, chosen)
 
+        tap("🗂️")
         tap(os.path.basename(library.base)[-10:])
         tap("Series")
         tap("Mad Men")
-        tap("⬆️")
+        tap("📁 ..")
         assert f"`{os.path.join(library.base, 'Series')}`" in _last(sent_messages)
         tap("✅")
 
         assert chosen == [os.path.join(library.base, "Series")]
         assert library.state.pickers == {}
 
-    def test_de_una_carpeta_conocida_se_sube_a_la_primera_pantalla(self, library, run_async, sent_messages, tap):
-        self._open(library, run_async, [])
-        tap(os.path.basename(library.video)[-10:])
+    def test_el_segundo_toque_no_entra_en_lo_que_ahora_hay_en_ese_sitio(
+        self, library, run_async, sent_messages, tap, press
+    ):
+        """Los botones señalan por posición: el segundo toque de un doble toque
+        llegaba con otra lista a la vista, y entraba (o elegía) otra carpeta."""
+        os.makedirs(os.path.join(library.base, "A", "dentro"))
+        picker_id = self._open(library, run_async, [])
+        tap("🗂️")
+        tap(os.path.basename(library.base)[-10:])
+        data = next(data for text, data in buttons_of(sent_messages) if text == "📁 A")
 
-        tap("⬆️")
+        press(data)
+        press(data)
 
-        assert library.picker.get_text("picker_choose") in _last(sent_messages)
+        assert library.state.pickers[picker_id]["current"] == os.path.join(library.base, "A")
+
+    def test_volver_desanda_el_camino_y_al_final_sale(self, library, run_async, sent_messages, tap):
+        os.makedirs(os.path.join(library.base, "Series"))
+        chosen = []
+        self._open(library, run_async, chosen)
+        tap("🗂️")
+        tap(os.path.basename(library.base)[-10:])
+        # Desde una conocida no se sube: es por donde se entró
+        assert not any(".." in text for text, _ in buttons_of(sent_messages))
+
+        tap("◀️")
+        assert library.picker.get_text("picker_enter") in _last(sent_messages)
+        tap("◀️")
+        assert _last(sent_messages) == "¿Dónde?"
+        tap("◀️")
+
+        assert chosen == [None] and library.state.pickers == {}
 
     def test_no_deja_elegir_la_carpeta_donde_ya_esta(self, library, run_async, sent_messages, tap, press):
         chosen = []
         picker_id = self._open(library, run_async, chosen, exclude=library.base)
+        assert not any(library.base[-20:] in text for text, _ in buttons_of(sent_messages))
 
+        tap("🗂️")
         tap(os.path.basename(library.base)[-10:])
 
         assert not any("✅" in text for text, _ in buttons_of(sent_messages))
@@ -126,6 +205,7 @@ class TestSelector:
         folders.add_favorite(library.media)
         chosen = []
         self._open(library, run_async, chosen)
+        tap("🗂️")
         tap(os.path.basename(library.media)[-10:])
         tap("➕")
 
@@ -135,37 +215,63 @@ class TestSelector:
         assert chosen == [os.path.join(library.media, "Series nuevas")]
         assert os.path.isdir(chosen[0])
 
-    def test_una_ruta_escrita_fuera_de_un_volumen_se_rechaza(self, library, run_async, sent_messages, tap, write):
+    def test_escribir_una_ruta_la_elige(self, library, run_async, tap, write):
+        chosen = []
+        self._open(library, run_async, chosen)
+        tap("📝")
+
+        assert write(os.path.join(library.media, "Cine"))
+
+        assert chosen == [os.path.join(library.media, "Cine")] and os.path.isdir(chosen[0])
+
+    def test_una_ruta_escrita_fuera_de_un_volumen_se_rechaza_y_se_puede_corregir(
+        self, library, run_async, sent_messages, tap, write
+    ):
         chosen = []
         self._open(library, run_async, chosen)
         tap("📝")
 
         assert write(os.path.join(library.outside, "x"))
-
         assert library.picker.get_text("folder_error_outside") in _last(sent_messages)
         assert not os.path.exists(os.path.join(library.outside, "x"))
         assert chosen == []
 
-    def test_cancelar_avisa_a_quien_lo_abrio(self, library, run_async, tap):
+        assert write(library.media)
+        assert chosen == [library.media]
+
+    @pytest.mark.parametrize("how", ["botón", "texto"])
+    def test_cancelar_la_ruta_vuelve_al_selector(self, library, run_async, sent_messages, tap, write, how):
         chosen = []
         self._open(library, run_async, chosen)
-        tap("❌")
-        assert chosen == [None]
+        tap("📝")
+
+        if how == "botón":
+            tap("❌")
+        else:
+            assert write("cancelar")
+
+        assert _last(sent_messages) == "¿Dónde?" and chosen == []
+        assert not write("/downloads"), "ya no se espera ninguna ruta"
 
     def test_un_selector_de_antes_de_reiniciar_no_hace_nada(self, library, press, sent_messages):
         press(b"pk:p999:ok")
         assert sent_messages == []
 
-    def test_muchas_subcarpetas_van_por_paginas(self, library, run_async, sent_messages, tap):
-        for index in range(20):
+    def test_muchas_subcarpetas_van_por_paginas(self, library, run_async, sent_messages, tap, write):
+        for index in range(25):
             os.makedirs(os.path.join(library.base, f"c{index:02d}"))
         self._open(library, run_async, [])
+        tap("🗂️")
         tap(os.path.basename(library.base)[-10:])
 
         labels = [text for text, _ in buttons_of(sent_messages)]
         assert "1/3" in labels and sum(1 for label in labels if label.startswith("📁")) == library.picker.PAGE_SIZE
-        tap("»")
-        assert "📁 c08" in [text for text, _ in buttons_of(sent_messages)]
+        tap("➡️")
+        assert "📁 c10" in [text for text, _ in buttons_of(sent_messages)]
+        # Y a cualquiera, escribiendo su número
+        tap("2/3")
+        assert write("3")
+        assert "📁 c20" in [text for text, _ in buttons_of(sent_messages)]
 
 
 class TestTextoPedido:
@@ -218,10 +324,11 @@ class TestCarpetasEnManage:
 
         assert f"`{folder}`" in _last(sent_messages)
         buttons = buttons_of(sent_messages)
-        assert [text for text, _ in buttons[:2]] == ["1. 📽️ b.mkv · 4 B", "2. 📁 Extras · 0 B"]
-        assert buttons[0][1].startswith(b"fileact:") and buttons[1][1].startswith(b"fm:o:")
+        # Las carpetas, las primeras
+        assert [text for text, _ in buttons[1:3]] == ["📁 Extras · 0 B", "🎬 b.mkv · 4 B"]
+        assert buttons[1][1].startswith(b"fm:o:") and buttons[2][1].startswith(b"fileact:")
         # Subir desde una carpeta que cuelga de descargas lleva a la de descargas
-        assert (library.manage.get_text("button_picker_up"), b"fm:o:" + _register(library, library.base)) in buttons
+        assert _up(library, sent_messages) == [b"fm:o:" + _register(library, library.base)]
         assert all(len(data) <= CALLBACK_DATA_LIMIT for _, data in buttons)
 
     def test_desde_dentro_se_vuelve_a_la_carpeta_de_encima(self, library, press, sent_messages):
@@ -229,12 +336,13 @@ class TestCarpetasEnManage:
         target = _touch(os.path.join(inner, "01.mkv"))
 
         press(b"fileact:" + _register(library, target))
-        back = [data for text, data in buttons_of(sent_messages) if text == library.manage.get_text("button_back_to_manage")]
-        assert back == [b"fm:o:" + _register(library, inner)]
+        assert _back(library, sent_messages) == [b"fm:o:" + _register(library, inner)]
 
         press(b"fm:o:" + _register(library, inner))
-        up = [data for text, data in buttons_of(sent_messages) if text == library.manage.get_text("button_picker_up")]
-        assert up == [b"fm:o:" + _register(library, os.path.join(library.base, "Serie"))]
+        assert _up(library, sent_messages) == [b"fm:o:" + _register(library, os.path.join(library.base, "Serie"))]
+        # La primera, como en cualquier explorador. «Subir a …» parecía subir un
+        # archivo a esa carpeta
+        assert buttons_of(sent_messages)[0][0] == "📁 .. (Serie)"
 
     def test_una_carpeta_vacia_lo_dice(self, library, press, sent_messages):
         folder = os.path.join(library.base, "Vacía")
@@ -251,11 +359,49 @@ class TestCarpetasEnManage:
             _touch(os.path.join(folder, f"f{index:02d}.txt"))
         file_id = _register(library, folder)
 
-        press(b"fm:o:" + file_id + b":2")
+        press(b"fm:o:" + file_id + b":4")
 
         labels = [text for text, _ in buttons_of(sent_messages)]
-        assert labels[0] == "41. 📚 f40.txt · 4 B" and "3/3" in labels
-        assert b"fm:o:" + file_id + b":1" in [data for _, data in buttons_of(sent_messages)]
+        # «..» va la primera también en las demás páginas
+        assert labels[:2] == ["📁 .. (base)", "📚 f40.txt · 4 B"] and "5/5" in labels
+        assert library.files.get_text("listing_page", 5, 5) in _last(sent_messages)
+        assert b"fm:o:" + file_id + b":3" in [data for _, data in buttons_of(sent_messages)]
+
+    def test_se_puede_ir_a_una_pagina_escribiendo_su_numero(self, library, press, tap, write, sent_messages):
+        folder = os.path.join(library.base, "Muchos")
+        for index in range(45):
+            _touch(os.path.join(folder, f"f{index:02d}.txt"))
+        press(b"fm:o:" + _register(library, folder))
+
+        tap("1/5")
+        assert library.pages.get_text("goto_page_ask", 5) in _last(sent_messages)
+        for wrong in ("0", "6", "dos", "²"):
+            assert write(wrong)
+            assert library.pages.get_text("goto_page_invalid", 5) in _last(sent_messages)
+        assert write("3")
+
+        assert buttons_of(sent_messages)[1][0] == "📚 f20.txt · 4 B"
+        # Y al cancelar, a la que se estaba viendo
+        tap("3/5")
+        tap("❌")
+        assert buttons_of(sent_messages)[1][0] == "📚 f20.txt · 4 B"
+        tap("3/5")
+        assert write("cancelar")
+        assert buttons_of(sent_messages)[1][0] == "📚 f20.txt · 4 B"
+
+    def test_las_flechas_que_no_llevan_a_ningun_sitio_no_hacen_nada(self, library, press, sent_messages):
+        press(b"noop")
+        assert sent_messages == []
+
+    def test_volver_a_la_carpeta_de_encima_es_a_la_pagina_en_la_que_se_estaba(self, library, press, sent_messages):
+        for index in range(25):
+            os.makedirs(os.path.join(library.base, f"c{index:02d}"))
+        base = _register(library, library.base)
+
+        press(b"fm:o:" + base + b":2")
+        press(b"fm:o:" + _register(library, os.path.join(library.base, "c24")))
+
+        assert _up(library, sent_messages) == [b"fm:o:" + base + b":2"]
 
     def test_nueva_carpeta_desde_la_que_esta_abierta(self, library, press, tap, write, sent_messages):
         """Para crear una carpeta había que pasar por «Mover» o por los ajustes."""
@@ -263,7 +409,7 @@ class TestCarpetasEnManage:
         press(b"fm:o:" + _register(library, library.base))
 
         tap("➕")
-        assert library.files.get_text("manage_new_folder_ask", f"`{library.base}`") == _last(sent_messages)
+        assert library.files.get_text("manage_new_folder_ask", library.base) in _last(sent_messages)
         # Un nombre que no vale se dice, y se sigue esperando otro
         assert write("a/b")
         assert library.files.get_text("rename_invalid_chars") in _last(sent_messages)
@@ -281,7 +427,17 @@ class TestCarpetasEnManage:
         tap("➕")
         assert write("Series")
 
-        assert library.files.get_text("rename_already_exists_title") in _last(sent_messages)
+        assert library.files.get_text("rename_already_exists", "Series") in _last(sent_messages)
+
+    def test_la_carpeta_nueva_sale_en_la_pagina_que_se_ensena(self, library, press, tap, write, sent_messages):
+        for index in range(15):
+            os.makedirs(os.path.join(library.base, f"c{index:02d}"))
+        press(b"fm:o:" + _register(library, library.base))
+
+        tap("➕")
+        assert write("Zeta")
+
+        assert any("📁 Zeta" in text for text, _ in buttons_of(sent_messages))
 
     def test_lo_que_ya_no_existe(self, library, press, sent_messages):
         press(b"fm:o:m999_1")
@@ -295,19 +451,19 @@ class TestMoverDesdeManage:
 
         press(b"fm:mv:" + file_id)
         tap(os.path.basename(library.video)[-10:])
-        tap("✅")
 
         moved = os.path.join(library.video, "peli.mkv")
         assert os.path.isfile(moved) and not os.path.exists(target)
-        assert library.files.get_text("move_done", "peli.mkv", library.video) in _last(sent_messages)
-        # El botón de siempre sigue valiendo, ahora para la ruta nueva
+        assert "peli.mkv" in _last(sent_messages) and f"`{library.video}`" in _last(sent_messages)
+        # Se vuelve a su ficha, que ya es la de la ruta nueva
+        assert _back(library, sent_messages) == [b"fileact:" + file_id]
         assert library.state.pending_file_actions[file_id.decode()] == moved
 
     def test_cancelar_vuelve_a_las_acciones_sin_mover(self, library, press, tap, sent_messages):
         target = _touch(os.path.join(library.base, "peli.mkv"))
         press(b"fm:mv:" + _register(library, target))
 
-        tap("❌")
+        tap("◀️")
 
         assert os.path.exists(target)
         assert any(data.startswith(b"rename:") for _, data in buttons_of(sent_messages))
@@ -316,9 +472,8 @@ class TestMoverDesdeManage:
         target = _touch(os.path.join(library.base, "peli.mkv"), size=1)
         _touch(os.path.join(library.video, "peli.mkv"), size=9)
         press(b"fm:mv:" + _register(library, target))
-        tap(os.path.basename(library.video)[-10:])
 
-        tap("✅")
+        tap(os.path.basename(library.video)[-10:])
 
         assert library.files.get_text("move_error_exists", "peli.mkv") in _last(sent_messages)
         assert os.path.getsize(os.path.join(library.video, "peli.mkv")) == 9 and os.path.exists(target)
@@ -330,7 +485,8 @@ class TestMoverDesdeManage:
 
         press(b"fm:mv:" + _register(library, target))
 
-        assert buttons_of(sent_messages)[0][0] == f"✨ {library.picker.short_path(show)}"
+        assert buttons_of(sent_messages)[0][0] == f"✨ {library.picker.shorten_path(show)}"
+        assert library.files.get_text("move_series_hint") in _last(sent_messages)
 
     def test_con_las_series_desactivadas_no_la_propone(self, library, press, sent_messages):
         settings.put("series.suggest", False)
@@ -343,24 +499,26 @@ class TestMoverDesdeManage:
 
 
 class TestRenombrarConLaSugerencia:
-    def test_renombrar_la_ofrece_y_un_toque_la_aplica(self, library, press, tap, sent_messages):
+    def test_la_ficha_la_ofrece_y_un_toque_la_aplica(self, library, press, tap, sent_messages):
         target = _touch(os.path.join(library.base, "The.Matrix.1999.1080p.BluRay.mkv"))
         _touch(os.path.join(library.base, "The.Matrix.1999.1080p.BluRay.srt"))
         file_id = _register(library, target)
 
-        press(b"rename:" + file_id)
+        press(b"fileact:" + file_id)
         assert "`The Matrix (1999) - 1080p.mkv`" in _last(sent_messages)
-        tap("✅")
+        assert library.manage.get_text("rename_subtitles_too", 1) in _last(sent_messages)
+        tap("🪄")
 
         assert sorted(os.listdir(library.base)) == ["The Matrix (1999) - 1080p.mkv", "The Matrix (1999) - 1080p.srt"]
-        assert library.manage.get_text("rename_subtitles_too", 1) in _last(sent_messages)
+        assert library.manage.get_text("rename_done_subtitles", 1) in _last(sent_messages)
         assert library.state.pending_file_actions[file_id.decode()].endswith("The Matrix (1999) - 1080p.mkv")
-        # Ya no se espera el nombre escrito a mano
-        assert not library.state.pending_renames
+        # Se vuelve a la ficha, que ya no tiene nada que sugerir
+        tap("◀️")
+        assert not any("🪄" in text for text, _ in buttons_of(sent_messages))
 
     def test_sin_sugerencia_no_hay_boton(self, library, press, sent_messages):
-        press(b"rename:" + _register(library, _touch(os.path.join(library.base, "notas.txt"))))
-        assert [data.split(b":")[0] for _, data in buttons_of(sent_messages)] == [b"fileact"]
+        press(b"fileact:" + _register(library, _touch(os.path.join(library.base, "notas.txt"))))
+        assert not any("🪄" in text for text, _ in buttons_of(sent_messages))
 
     def test_si_el_nombre_ya_existe_no_pisa(self, library, press, sent_messages):
         target = _touch(os.path.join(library.base, "The.Matrix.1999.1080p.BluRay.mkv"), size=1)
@@ -368,7 +526,7 @@ class TestRenombrarConLaSugerencia:
 
         press(b"fm:rs:" + _register(library, target))
 
-        assert library.files.get_text("rename_already_exists_title") in _last(sent_messages)
+        assert library.files.get_text("rename_already_exists", "The Matrix (1999) - 1080p.mkv") in _last(sent_messages)
         assert os.path.exists(target)
 
     def test_renombrar_a_mano_tambien_se_lleva_los_subtitulos(self, library, press, run_async, sent_messages):
@@ -396,32 +554,32 @@ class TestRenombrarTodo:
 
         press(b"fm:ra:" + file_id)
         preview = _last(sent_messages)
-        assert library.files.get_text("rename_all_count", 2, 2) in preview
+        assert "¿Renombrar 2 carpetas y 2 archivos?" in preview
         assert "`Mad Men (2007) - 1080p`" in preview and "`1x01 - Mad Men - 1080p.mkv`" in preview
         assert os.path.isdir(series), "la vista previa no toca nada"
-        tap("✅")
+        tap("Confirmar")
 
         renamed = os.path.join(library.base, "Mad Men (2007) - 1080p")
         assert sorted(os.listdir(os.path.join(renamed, "T1 - Mad Men - 1080p"))) == [
             "1x01 - Mad Men - 1080p.mkv", "1x02 - Mad Men - 1080p.mkv"]
-        assert library.files.get_text("rename_all_done", 2, 2) in _last(sent_messages)
+        assert library.files.get_text("rename_all_done", "2 carpetas y 2 archivos") in _last(sent_messages)
         assert library.state.pending_file_actions[file_id.decode()] == renamed
 
     def test_se_renombra_lo_que_se_enseño_y_no_lo_que_llegue_despues(self, library, series, press, tap):
         press(b"fm:ra:" + _register(library, series))
         late = _touch(os.path.join(series, "Mad.Men.2007.S01.1080p", "Mad.Men.S01E03.1080p.mkv"))
 
-        tap("✅")
+        tap("Confirmar")
 
         assert os.path.basename(late) in os.listdir(os.path.join(library.base, "Mad Men (2007) - 1080p", "T1 - Mad Men - 1080p"))
 
     def test_un_doble_toque_no_renombra_dos_veces(self, library, series, press, sent_messages):
-        file_id = _register(library, series)
-        press(b"fm:ra:" + file_id)
-        press(b"fm:rc:i." + file_id)
+        press(b"fm:ra:" + _register(library, series))
+        confirm = next(data for _, data in buttons_of(sent_messages) if data.startswith(b"fm:rc:"))
+        press(confirm)
         count = len(sent_messages)
 
-        press(b"fm:rc:i." + file_id)
+        press(confirm)
 
         assert len(sent_messages) == count
 
@@ -448,35 +606,34 @@ class TestAccionesConTodos:
         _touch(os.path.join(library.video, "b.mkv"), size=99)
 
         press(b"fm:ma:" + ref)
-        assert library.files.get_text("mass_title", 3) in _last(sent_messages)
+        assert library.files.get_text("mass_title", f"📂 `{folder}`", 3) in _last(sent_messages)
         tap("📦")
         tap(os.path.basename(library.video)[-10:])
-        tap("✅")
 
         assert sorted(os.listdir(library.video)) == ["Sub", "a.mkv", "b.mkv"]
         assert os.listdir(folder) == ["b.mkv"], "el que chocaba se queda donde estaba"
         assert os.path.getsize(os.path.join(library.video, "b.mkv")) == 99
-        assert library.files.get_text("mass_move_done", 2, 3, library.video) in _last(sent_messages)
+        assert library.files.get_text("mass_move_done", 2, library.video) in _last(sent_messages)
         assert library.files.get_text("move_error_exists", "b.mkv") in _last(sent_messages)
 
     def test_borrarlos_pide_confirmar_y_borra_lo_que_se_enseño(self, library, folder, press, tap, sent_messages):
         ref = _register(library, folder)
         press(b"fm:md:" + ref)
-        assert library.files.get_text("mass_delete_question", 3, "30.00 B") in _last(sent_messages)
+        assert "¿Eliminar 3 elementos?" in _last(sent_messages) and "30 B" in _last(sent_messages)
         assert len(os.listdir(folder)) == 3
         late = _touch(os.path.join(folder, "llega_despues.mkv"))
 
-        tap("✅")
+        tap("Sí, eliminar")
 
         assert os.listdir(folder) == ["llega_despues.mkv"] and os.path.exists(late)
-        assert library.files.get_text("mass_delete_done", 3, 3) in _last(sent_messages)
+        assert library.files.get_text("mass_delete_done", 3) in _last(sent_messages)
 
     def test_sin_haber_visto_la_confirmacion_no_se_borra_nada(self, library, folder, press, sent_messages):
         press(b"fm:mdc:" + _register(library, folder))
         assert len(os.listdir(folder)) == 3 and sent_messages == []
 
     def test_una_confirmacion_caducada_avisa_y_un_doble_toque_no(
-        self, library, folder, press, tap, monkeypatch
+        self, library, folder, press, sent_messages, monkeypatch
     ):
         """«Sí, eliminar» de antes de reiniciar el bot no hacía nada ni decía
         por qué. El segundo toque de un doble toque sigue sin decir nada."""
@@ -493,8 +650,9 @@ class TestAccionesConTodos:
         assert len(os.listdir(folder)) == 3
 
         press(b"fm:md:" + ref)
-        press(b"fm:mdc:" + ref)
-        press(b"fm:mdc:" + ref)
+        confirm = next(data for _, data in buttons_of(sent_messages) if data.startswith(b"fm:mdc:"))
+        press(confirm)
+        press(confirm)
         assert answers[-2:] == [((), {}), ((), {})]
 
     def test_un_aviso_de_llegada_caducado_lo_dice(self, library, press, monkeypatch):
@@ -518,19 +676,48 @@ class TestAccionesConTodos:
 
         assert library.state.short_id("a") != first
 
-    def test_la_confirmacion_de_otro_admin_no_vale(self, library, folder, press, run_async):
-        ref = _register(library, folder)
-        press(b"fm:md:" + ref)
+    def test_la_confirmacion_de_otro_admin_no_vale(self, library, folder, press, tap, run_async, sent_messages):
+        press(b"fm:md:" + _register(library, folder))
+        confirm = next(data for _, data in buttons_of(sent_messages) if data.startswith(b"fm:mdc:"))
 
-        other = ButtonPress(b"fm:mdc:" + ref, sender_id=4242)
-        run_async(library.files.mass_delete_confirmed(other, ref.decode()))
+        other = ButtonPress(confirm, sender_id=4242)
+        run_async(library.files.mass_delete_confirmed(other, confirm.decode().rpartition(":")[2]))
 
         assert len(os.listdir(folder)) == 3
+        tap("Sí, eliminar")
+        assert os.listdir(folder) == [], "la de quien lo pidió sigue valiendo"
+
+    @pytest.mark.parametrize("opened, confirmed", [(b"fm:md:", "Sí, eliminar"), (b"fm:mr:", "Confirmar")])
+    def test_cada_mensaje_confirma_lo_que_ensena_el(self, library, press, sent_messages, opened, confirmed):
+        """La confirmación era de la carpeta y no del mensaje: abierta en otro
+        cuando ya había más cosas, el «Sí» del primero se las llevaba también."""
+        folder = os.path.join(library.base, "Pendientes")
+        first = _touch(os.path.join(folder, "Mad.Men.S01E01.720p.mkv"))
+        ref = _register(library, folder)
+        press(opened + ref, message_id=1)
+        confirm = next(data for text, data in buttons_of(sent_messages) if confirmed in text)
+        late = _touch(os.path.join(folder, "Mad.Men.S01E02.720p.mkv"))
+        press(opened + ref, message_id=2)
+
+        press(confirm, message_id=1)
+
+        assert not os.path.exists(first) and os.path.exists(late)
+        # Y la del segundo sigue valiendo para lo suyo
+        press(next(data for text, data in buttons_of(sent_messages, -2) if confirmed in text)
+              if any(confirmed in text for text, _ in buttons_of(sent_messages, -2)) else confirm, message_id=2)
+
+    def test_mover_todos_lleva_lo_que_se_conto_al_abrirlo(self, library, folder, press, tap):
+        press(b"fm:mm:" + _register(library, folder))
+        late = _touch(os.path.join(folder, "llega_despues.mkv"))
+
+        tap(os.path.basename(library.video)[-10:])
+
+        assert os.listdir(folder) == ["llega_despues.mkv"] and os.path.exists(late)
 
     def test_cancelar_el_borrado_vuelve_al_menu(self, library, folder, press, tap, sent_messages):
         press(b"fm:md:" + _register(library, folder))
-        tap("❌")
-        assert library.files.get_text("mass_title", 3) in _last(sent_messages)
+        tap("◀️")
+        assert library.files.get_text("mass_help") in _last(sent_messages)
         assert len(os.listdir(folder)) == 3
 
     def test_un_listado_vacio(self, library, press, sent_messages):
@@ -538,6 +725,222 @@ class TestAccionesConTodos:
         os.makedirs(empty)
         press(b"fm:ma:" + _register(library, empty))
         assert library.files.get_text("mass_nothing") in _last(sent_messages)
+
+
+class TestVolverNoDaVueltas:
+    """«Volver» llevaba a una carpeta que ya no estaba, y el «Volver» de ese
+    aviso, a la misma."""
+
+    def test_tras_eliminar_la_carpeta_abierta(self, library, press, tap, sent_messages):
+        inner = os.path.join(library.base, "A", "B")
+        _touch(os.path.join(inner, "x.txt"))
+        press(b"fm:o:" + _register(library, os.path.dirname(inner)))
+        press(b"fm:o:" + _register(library, inner))
+        tap("🔧")
+        tap("🗑️")
+        tap("Sí, eliminar")
+
+        assert _back(library, sent_messages) == [b"fm:o:" + _register(library, os.path.dirname(inner)) + b":0"]
+
+    def test_si_la_borran_por_fuera(self, library, press, sent_messages):
+        inner = os.path.join(library.base, "A", "B")
+        os.makedirs(inner)
+        press(b"fm:o:" + _register(library, inner))
+        os.rmdir(inner)
+
+        press(b"fm:o:" + _register(library, inner) + b":0")
+
+        assert _last(sent_messages) == library.manage.get_text("error_item_not_found")
+        back = _back(library, sent_messages)
+        press(back[0])
+        assert _last(sent_messages) != library.manage.get_text("error_item_not_found")
+
+
+class TestDejarDeEsperarUnTexto:
+    """Una pregunta es de su mensaje: en cuanto enseña otra cosa ya no espera la
+    respuesta. Tras «Cancelar» en «Ir a la página», lo siguiente que se escribía
+    borraba el mensaje del usuario y tapaba la pantalla."""
+
+    def test_en_una_busqueda(self, library, run_async, press, tap, write, sent_messages):
+        for index in range(15):
+            _touch(os.path.join(library.base, f"casa {index:02d}.txt"))
+        run_async(library.files.send_find(ButtonPress(b"x:1"), "casa", None))
+        tap("1/2")
+        tap("❌")
+
+        assert not write("hola")
+
+    def test_en_el_selector_de_carpeta(self, library, press, tap, write, sent_messages):
+        for index in range(12):
+            folders.add_favorite(os.path.join(library.media, f"f{index:02d}"))
+        target = _touch(os.path.join(library.base, "peli.mkv"))
+        press(b"fm:mv:" + _register(library, target))
+        tap("1/2")
+        tap("❌")
+        tap("⭐")
+
+        assert not os.path.exists(target) and not write("gracias")
+
+    def test_lo_que_pide_otro_mensaje_sigue_esperando(self, library, press, write):
+        first = _touch(os.path.join(library.base, "a.txt"))
+        press(b"rename:" + _register(library, first), message_id=1)
+
+        press(b"fm:o:" + _register(library, library.base), message_id=2)
+
+        assert [data["message_id"] for data in library.state.pending_renames[999]] == [1]
+
+
+class TestDobleToque:
+    def test_en_usar_sugerencia(self, library, press, tap, sent_messages):
+        """El segundo decía que no se había podido renombrar, encima del
+        «Renombrado a»."""
+        target = _touch(os.path.join(library.base, "The.Matrix.1999.1080p.BluRay.mkv"))
+        file_id = _register(library, target)
+        press(b"fileact:" + file_id)
+
+        press(b"fm:rs:" + file_id)
+        done = _last(sent_messages)
+        press(b"fm:rs:" + file_id)
+
+        assert _last(sent_messages) == done and "The Matrix (1999) - 1080p.mkv" in done
+
+    def test_se_puede_volver_a_usar_desde_la_ficha(self, library, press, sent_messages):
+        target = _touch(os.path.join(library.base, "The.Matrix.1999.1080p.BluRay.mkv"))
+        taken = _touch(os.path.join(library.base, "The Matrix (1999) - 1080p.mkv"))
+        file_id = _register(library, target)
+        press(b"fileact:" + file_id)
+        press(b"fm:rs:" + file_id)
+        os.remove(taken)
+
+        press(b"fileact:" + file_id)
+        press(b"fm:rs:" + file_id)
+
+        assert os.path.exists(taken) and not os.path.exists(target)
+
+
+class TestNombresQueNoSonUtf8:
+    @pytest.fixture
+    def folder(self, library):
+        raw = os.path.join(os.fsencode(library.base), b"caf\xe9")
+        try:
+            os.mkdir(raw)
+            with open(os.path.join(raw, b"S\xe9rie.S01E01.720p.mkv"), "wb"):
+                pass
+        except OSError:
+            pytest.skip("este sistema de ficheros no admite nombres que no son UTF-8")
+        return os.fsdecode(raw)
+
+    @pytest.mark.parametrize("call", [b"fm:o:", b"fm:nf:", b"fm:ma:", b"fm:md:", b"fm:mm:", b"fm:mr:", b"fm:ra:",
+                                      b"fm:mv:", b"fileact:", b"delete:", b"rename:"])
+    def test_ninguna_pantalla_de_esa_carpeta_se_rompe(self, library, folder, press, sent_messages, call):
+        press(call + _register(library, folder))
+        press(b"fileact:" + _register(library, os.path.join(folder, os.listdir(folder)[0])))
+
+        for _, text, kwargs in sent_messages:
+            text.encode("utf-8")
+            for row in kwargs.get("buttons") or []:
+                for button in row:
+                    bytes(button)  # Telethon serializa así los botones al enviarlos
+        # Lo que enseña el nombre lo enseña legible; renombrar todo no tiene qué ofrecer
+        nothing = library.files.get_text("rename_all_nothing")
+        assert "\\xe9" in sent_messages[0][1] or sent_messages[0][1] == nothing
+
+    def test_no_se_puede_guardar_como_favorita(self, library, folder):
+        """No cabe en settings.json, y con ella dentro no se guardaba ningún ajuste."""
+        with pytest.raises(folders.FolderError):
+            folders.add_favorite(folder)
+        settings.put("language", "EN")
+        assert settings.language() == "EN" and not library.settings.store.write_error()
+
+
+class TestLoQueUsanLosAjustes:
+    """Las carpetas de descarga y las favoritas, a las que apuntan los ajustes
+    por su ruta, no se tocan desde /manage. «Seleccionar todo» en la que las
+    contenía sí las movía, las renombraba y las eliminaba: el bot se quedaba
+    descargando en una carpeta que ya no existía."""
+
+    @pytest.fixture
+    def videos(self, library):
+        path = os.path.join(library.base, "Cine", "HD")
+        folders.set_kind_folder("video", path)
+        _touch(os.path.join(path, "peli.mkv"))
+        _touch(os.path.join(library.base, "suelto.txt"))
+        return path
+
+    def test_no_entran_en_las_acciones_con_todos(self, library, videos, press, tap, sent_messages):
+        press(b"fm:ma:" + _register(library, library.base))
+        # «Cine» no es una carpeta de descarga, pero lleva una dentro
+        assert library.files.get_text("mass_title", f"📂 `{library.base}`", 1) in _last(sent_messages)
+        assert library.files.get_text("mass_protected", 1) in _last(sent_messages)
+
+        tap("🗑️")
+        tap("Sí, eliminar")
+
+        assert os.path.exists(os.path.join(videos, "peli.mkv"))
+        assert not os.path.exists(os.path.join(library.base, "suelto.txt"))
+
+    def test_su_ficha_lo_dice_y_no_ofrece_nada_que_las_cambie(self, library, videos, press, sent_messages):
+        press(b"fileact:" + _register(library, os.path.dirname(videos)))
+
+        assert library.manage.get_text("item_protected") in _last(sent_messages)
+        assert [data.split(b":")[0] for _, data in buttons_of(sent_messages)] == [b"fm", b"close"]
+
+    @pytest.mark.parametrize("action", [b"rename:", b"delete:", b"confirmdelete:", b"fm:mv:", b"fm:rs:", b"fm:ra:"])
+    def test_un_boton_de_antes_tampoco_vale(self, library, videos, press, sent_messages, action):
+        press(action + _register(library, videos))
+
+        assert _last(sent_messages) == library.manage.get_text("item_protected")
+        assert os.path.exists(os.path.join(videos, "peli.mkv"))
+        assert not library.state.pending_renames
+
+    def test_si_solo_hay_de_esas_lo_dice(self, library, videos, press, sent_messages):
+        press(b"fm:ma:" + _register(library, os.path.dirname(videos)))
+
+        assert _last(sent_messages) == library.files.get_text("mass_protected", 1)
+
+
+    def test_en_una_busqueda_lo_de_dentro_si_cuenta(self, library, run_async, press, sent_messages):
+        """La carpeta protegida se llevaba con ella, sin decirlo, lo que la
+        búsqueda había encontrado dentro."""
+        series = os.path.join(library.base, "series")
+        for name in ("series 1.mkv", "series 2.mkv"):
+            _touch(os.path.join(series, name))
+        folders.add_favorite(series)
+        run_async(library.files.send_find(ButtonPress(b"x:1"), "series", None))
+        # Lo de dentro solo cuenta una vez en el total
+        assert "📁 1 carpeta · 📄 2 archivos · 💾 8 B" in _last(sent_messages)
+
+        press(next(data for _, data in buttons_of(sent_messages) if data.startswith(b"fm:ma:")))
+
+        assert library.files.get_text("mass_title", "🔍 `series`", 2) in _last(sent_messages)
+        assert library.files.get_text("mass_protected", 1) in _last(sent_messages)
+
+
+class TestAccionesConUnaBusqueda:
+    @pytest.fixture
+    def found(self, library, run_async, press, sent_messages):
+        """Una búsqueda que encuentra una carpeta y también lo que lleva dentro."""
+        for name in ("Pioneer.One.S01/Pioneer.One.S01E01.mkv", "Pioneer.One.S01/Pioneer.One.S01E02.mkv", "pioneer.txt"):
+            _touch(os.path.join(library.base, name))
+        run_async(library.files.send_find(ButtonPress(b"x:1"), "pioneer", None))
+        press(next(data for _, data in buttons_of(sent_messages) if data.startswith(b"fm:ma:q.")))
+
+    def test_la_carpeta_cuenta_una_vez(self, library, found, sent_messages):
+        assert library.files.get_text("mass_title", "🔍 `pioneer`", 2) in _last(sent_messages)
+
+    def test_mover_no_da_por_perdido_lo_que_iba_dentro(self, library, found, tap, sent_messages):
+        tap("📦")
+        tap(os.path.basename(library.video)[-10:])
+
+        assert sorted(os.listdir(library.video)) == ["Pioneer.One.S01", "pioneer.txt"]
+        assert _last(sent_messages) == library.files.get_text("mass_move_done", 2, library.video)
+
+    def test_renombrar_no_repite_ninguno(self, library, found, tap, sent_messages):
+        tap("🪄")
+        assert "¿Renombrar 1 carpeta y 2 archivos?" in _last(sent_messages)
+        tap("Confirmar")
+
+        assert _last(sent_messages) == library.files.get_text("rename_all_done", "1 carpeta y 2 archivos")
 
 
 class TestBuscar:
@@ -551,11 +954,11 @@ class TestBuscar:
         self._find(library, run_async, "casa")
 
         buttons = buttons_of(sent_messages)
-        assert [text for text, _ in buttons[:2]] == ["1. 📽️ Casa.Tomada.mkv · 4 B", "2. 📁 La Casa de Papel · 4 B"]
+        assert [text for text, _ in buttons[:2]] == ["🎬 Casa.Tomada.mkv · 4 B", "📁 La Casa de Papel · 4 B"]
         assert buttons[0][1].startswith(b"fileact:") and buttons[1][1].startswith(b"fm:o:")
         mass = [data for _, data in buttons if data.startswith(b"fm:ma:q.")]
         press(mass[0])
-        assert library.files.get_text("mass_title", 2) in _last(sent_messages)
+        assert library.files.get_text("mass_title", "🔍 `casa`", 2) in _last(sent_messages)
 
     def test_sin_texto_explica_como_se_usa(self, library, run_async, sent_messages):
         self._find(library, run_async, "")
@@ -563,16 +966,16 @@ class TestBuscar:
 
     def test_sin_resultados(self, library, run_async, sent_messages):
         self._find(library, run_async, "nada de nada")
-        assert library.files.get_text("find_none", "nada de nada") in _last(sent_messages)
+        assert "nada de nada" in _last(sent_messages) and library.files.get_text("find_none") in _last(sent_messages)
 
     def test_los_resultados_van_por_paginas(self, library, run_async, sent_messages, tap):
         for index in range(25):
             _touch(os.path.join(library.base, f"casa {index:02d}.txt"))
         self._find(library, run_async, "casa")
 
-        tap("»")
+        tap("➡️")
 
-        assert buttons_of(sent_messages)[0][0] == "21. 📚 casa 20.txt · 4 B"
+        assert buttons_of(sent_messages)[0][0] == "📚 casa 10.txt · 4 B"
 
 
 class TestDescargaRecienLlegada:
@@ -723,9 +1126,9 @@ class TestDescargaRecienLlegada:
         path = _touch(os.path.join(library.base, "documento.pdf"))
 
         self._arrive(library, run_async, path)
-        assert library.arrivals.get_text("arrival_ask_title", "documento.pdf") in _last(sent_messages)
+        assert "documento.pdf" in _last(sent_messages) and f"`{library.base}`" in _last(sent_messages)
+        assert library.arrivals.get_text("arrival_button_stay") in [text for text, _ in buttons_of(sent_messages)]
         tap(os.path.basename(library.media)[-10:])
-        tap("✅")
 
         assert os.path.isfile(os.path.join(library.media, "documento.pdf")) and not os.path.exists(path)
 
@@ -768,6 +1171,7 @@ class TestAjustes:
         press(b"cfg:folders")
         tap(library.settings.get_text("settings_folder_audio"))
         tap("📂")
+        tap("🗂️")
         tap(os.path.basename(library.media)[-10:])
         tap("Musica")
         tap("✅")
@@ -794,12 +1198,28 @@ class TestAjustes:
         # Otro volumen no sale entre las conocidas: se escribe su ruta
         tap("📝")
         assert write(library.media)
-        tap("✅")
         assert folders.favorites() == [library.media]
+        # Una que ya lo es no se vuelve a ofrecer
+        tap("➕")
+        assert not any(text.startswith("⭐") for text, _ in buttons_of(sent_messages))
+        tap("◀️")
 
         tap("🗑")
         assert folders.favorites() == []
         assert library.settings.get_text("settings_fav_empty") in _last(sent_messages)
+
+    def test_un_doble_toque_no_quita_dos_favoritas(self, library, press, sent_messages):
+        """El botón llevaba la posición: el segundo toque quitaba la que había
+        pasado a ocupar ese sitio."""
+        for name in ("A", "B"):
+            folders.add_favorite(os.path.join(library.media, name))
+        press(b"cfg:fav")
+        data = buttons_of(sent_messages)[0][1]
+
+        press(data)
+        press(data)
+
+        assert folders.favorites() == [os.path.join(library.media, "B")]
 
     @pytest.mark.parametrize("field, key, screen", [
         (b"ask", "folders.ask", b"folders"), (b"space", "folders.low_space", b"folders"),
@@ -866,22 +1286,22 @@ class TestAjustes:
         _touch(os.path.join(library.base, "suelto.mkv"))
 
         # La de vídeos está dentro de la general: no es otra entrada
-        assert library.manage.top_folders() == [library.base]
+        assert library.trail.top_folders() == [library.base]
         press(b"fm:r")
 
         labels = [text for text, _ in buttons_of(sent_messages)]
-        assert [label for label in labels if "📁" in label or "📽️" in label] == ["1. 📽️ suelto.mkv · 4 B", "2. 📁 Vídeos · 4 B"]
+        assert labels[:2] == ["📁 Vídeos · 4 B", "🎬 suelto.mkv · 4 B"]
         assert not any("peli.mkv" in label for label in labels), "lo de dentro está en su carpeta"
         # De la única carpeta por la que se entra no se sube: se vuelve al menú,
         # y no se ofrece renombrarla ni eliminarla
-        assert library.manage.get_text("button_home") in labels
-        assert library.manage.get_text("button_picker_up") not in labels
+        assert _back(library, sent_messages) == [b"home:main"]
+        assert _up(library, sent_messages) == []
         assert library.manage.get_text("manage_button_this_folder") not in labels
 
     def test_con_varias_carpetas_manage_deja_elegir_y_se_sube_a_ellas(self, library, press, sent_messages):
         series = os.path.join(library.media, "Series")
         folders.add_favorite(series)
-        tops = library.manage.top_folders()
+        tops = library.trail.top_folders()
         assert library.base in tops and series in tops
 
         press(b"fm:r")
@@ -890,7 +1310,7 @@ class TestAjustes:
         assert len(opened) == len(tops)
 
         press(opened[0])
-        assert (library.manage.get_text("button_picker_up"), b"fm:r") in buttons_of(sent_messages)
+        assert _back(library, sent_messages) == [b"fm:r"] and _up(library, sent_messages) == []
 
     def test_los_que_se_llaman_igual_llevan_su_carpeta(self, library):
         """El mismo nombre en dos carpetas (en los resultados de /find) daba
@@ -899,10 +1319,10 @@ class TestAjustes:
         _touch(os.path.join(library.video, "peli.mkv"))
         _touch(os.path.join(library.base, "otra.mkv"))
 
-        _, buttons = library.manage.build_manage_listing(
+        buttons, _, _ = library.files._listing_rows(
             [library.manage.item_info(os.path.join(folder, name))
              for folder, name in ((library.base, "otra.mkv"), (library.base, "peli.mkv"), (library.video, "peli.mkv"))],
-            0, 0, page_data=lambda number: "x", mass_ref="q.x", title="")
+            0, "fm:f:x")
 
         labels = [button.text for row in buttons for button in row if button_data(button).startswith(b"fileact:")]
         same = [label for label in labels if "peli.mkv" in label]
@@ -918,7 +1338,7 @@ class TestAjustes:
 
         run_async(library.manage.handle_delete_file(ButtonPress(b"delete:" + file_id)))
 
-        assert library.manage.get_text("file_actions_size", "30.00 B") in _last(sent_messages)
+        assert library.manage.get_text("listing_size", "30 B") in _last(sent_messages)
 
     def test_el_menu_principal_lleva_a_cada_cosa_y_se_vuelve_a_el(self, library, press, write, sent_messages):
         """/start es un menú con botones, y las pantallas de primer nivel
@@ -929,7 +1349,7 @@ class TestAjustes:
         assert datas == [b"home:manage", b"home:find", b"cfg:main", b"home:about", b"close"]
 
         def has_home():
-            return (library.home.get_text("button_home"), b"home:main") in buttons_of(sent_messages)
+            return b"home:main" in [data for _, data in buttons_of(sent_messages)]
 
         for data in (b"home:manage", b"cfg:main", b"home:about"):
             press(data)
@@ -937,7 +1357,7 @@ class TestAjustes:
 
         # Buscar pide el texto y enseña los resultados en el mismo mensaje
         press(b"home:find")
-        assert _last(sent_messages) == library.home.get_text("find_prompt") and has_home()
+        assert library.home.get_text("find_prompt") in _last(sent_messages) and has_home()
         assert write("peli")
         assert library.files.get_text("find_title", "peli") in _last(sent_messages)
         assert sent_messages[-1][0] == "edit" and has_home()
@@ -956,15 +1376,10 @@ class TestAjustes:
         de /find no se podía regresar a la búsqueda."""
         for index in range(25):
             _touch(os.path.join(library.base, f"peli{index:02d}.mkv"))
-        back_label = library.manage.get_text("button_back_to_manage")
-
-        def back():
-            return [data for text, data in buttons_of(sent_messages) if text == back_label]
-
         base = _register(library, library.base)
         press(b"fm:o:" + base + b":1")
         press(b"fileact:" + _register(library, os.path.join(library.base, "peli24.mkv")))
-        assert back() == [b"fm:o:" + base + b":1"]
+        assert _back(library, sent_messages) == [b"fm:o:" + base + b":1"]
 
         # Otro mensaje: una búsqueda, y una carpeta abierta desde ella
         folder = os.path.join(library.base, "Serie")
@@ -973,12 +1388,14 @@ class TestAjustes:
         library.state.find_queries[query_id] = "peli"
         press(f"fm:f:{query_id}:1".encode(), message_id=2)
         press(b"fileact:" + _register(library, os.path.join(library.base, "peli03.mkv")), message_id=2)
-        assert back() == [f"fm:f:{query_id}:1".encode()]
+        assert _back(library, sent_messages) == [f"fm:f:{query_id}:1".encode()]
 
+        # Desde la carpeta se vuelve a la búsqueda, y se sube a la que la contiene
         press(b"fm:o:" + _register(library, folder), message_id=2)
-        up = [data for text, data in buttons_of(sent_messages)
-              if text == library.manage.get_text("button_picker_up")]
-        assert up == [f"fm:f:{query_id}:1".encode()]
+        assert _back(library, sent_messages) == [f"fm:f:{query_id}:1".encode()]
+        assert _up(library, sent_messages) == [b"fm:o:" + base]
+        press(b"fm:o:" + base, message_id=2)
+        assert _back(library, sent_messages) == [f"fm:f:{query_id}:1".encode()], "subir no olvida la búsqueda"
 
     def test_salir_de_la_plantilla_deja_de_esperar_el_texto(self, library, press, write):
         press(b"cfg:tple:movie")
@@ -1024,7 +1441,7 @@ class TestEnElBot:
         renamed = os.path.join(library.base, "The Matrix (1999) - 1080p.mkv")
         assert sent == [(renamed, False)]
         notice = sent_messages[0][1]
-        assert "`The Matrix (1999) - 1080p.mkv`" in notice
+        assert "The Matrix (1999) - 1080p.mkv" in notice
         assert dropbot.get_text("arrival_renamed", "The.Matrix.1999.1080p.BluRay.mkv") in notice
 
     def test_si_se_va_a_enviar_y_borrar_no_se_ofrece_moverlo(
@@ -1049,7 +1466,7 @@ class TestEnElBot:
 
         run_async(dropbot.handle_success(make_event(), path, show_action_buttons=False))
 
-        assert dropbot.get_text("file_info_folder", f"`{library.video}`") in sent_messages[0][1]
+        assert f"{dropbot.get_text('file_info_folder')}: {library.video}" in shown_text(sent_messages[0][1])
 
     def test_un_episodio_numerado_se_propone_como_suposicion(
         self, library, downloaded, sent_messages, make_event, run_async

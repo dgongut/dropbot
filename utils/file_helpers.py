@@ -6,6 +6,8 @@ import glob
 import os
 import shutil
 import stat
+
+import name_parser
 from basic import MAX_FILENAME_BYTES, _truncate_to_bytes
 from config import (
     EXTENSIONS_TORRENT, EXTENSIONS_EBOOK, EXTENSIONS_VIDEO,
@@ -40,25 +42,21 @@ def partial_name(name):
 
 def format_file_size(size_bytes):
     """Formatea el tamaño del archivo en formato legible"""
-    for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
+    if size_bytes < 1024:
+        return f"{size_bytes:.0f} B"
+    for unit in ['KB', 'MB', 'GB', 'TB']:
+        size_bytes /= 1024.0
         if size_bytes < 1024.0:
             return f"{size_bytes:.2f} {unit}"
-        size_bytes /= 1024.0
-    return f"{size_bytes:.2f} PB"
+    return f"{size_bytes / 1024.0:.2f} PB"
 
 
-def get_directory_size(directory):
-    """Calcula el tamaño total de una carpeta recursivamente"""
-    total_size = 0
-    try:
-        for dirpath, _, filenames in os.walk(directory):
-            for filename in filenames:
-                filepath = os.path.join(dirpath, filename)
-                if os.path.exists(filepath):
-                    total_size += os.path.getsize(filepath)
-    except Exception as e:
-        warning(f"[FILE_SIZE] Error calculating folder size {directory}: {e}")
-    return total_size
+def short_size(size):
+    """Un tamaño para la columna de un listado: "1.2 GB", "25 MB"."""
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{size:.0f} {unit}" if unit == "B" or size >= 10 else f"{size:.1f} {unit}"
+        size /= 1024
 
 
 def get_unique_filename(directory, filename):
@@ -259,3 +257,14 @@ def get_file_icon(file_extension):
         return ZIP_ICO
     else:
         return DEF_ICO
+
+
+def item_icon(name, is_directory=False):
+    """El icono de un elemento de un listado: el de su tipo, y 📄 si no es de ninguno."""
+    if is_directory:
+        return "📁"
+    extension = os.path.splitext(name)[1].lower()
+    if extension.lstrip(".") in name_parser.SUBTITLE_EXTENSIONS:
+        return "💬"
+    icon = get_file_icon(extension)
+    return "📄" if icon == DEF_ICO else icon

@@ -44,7 +44,8 @@ class FolderError(Exception):
         self.code = code
 
 
-def _is_inside(path, parent):
+def is_inside(path, parent):
+    """Si `path` es `parent` o está dentro."""
     return path == parent or path.startswith(parent.rstrip("/") + "/")
 
 
@@ -53,14 +54,14 @@ def normalize(path):
     path = (path or "").strip()
     if not path.startswith("/") or "\0" in path or has_invisible_chars(path):
         return None
-    if len(path.encode("utf-8")) > MAX_PATH_BYTES:
+    if len(os.fsencode(path)) > MAX_PATH_BYTES:
         return None
     path = os.path.normpath(path)
     # normpath deja "//x" como está: POSIX lo permite, pero aquí es "/x"
     path = "/" + path.lstrip("/")
     for segment in path.split("/")[1:]:
         # Una carpeta oculta desaparecería de los listados del bot
-        if segment.startswith(".") or len(segment.encode("utf-8")) > MAX_FILENAME_BYTES:
+        if segment.startswith(".") or len(os.fsencode(segment)) > MAX_FILENAME_BYTES:
             return None
     return path
 
@@ -77,10 +78,10 @@ def is_allowed(path):
     # Resuelta: la parte que ya existe puede ser un enlace hacia fuera
     real = os.path.realpath(path)
     for candidate in {path, real}:
-        if any(_is_inside(candidate, root) for root in _forbidden_roots()):
+        if any(is_inside(candidate, root) for root in _forbidden_roots()):
             return False
     base = os.path.realpath(config.DOWNLOAD_PATH)
-    if _is_inside(real, base):
+    if is_inside(real, base):
         return True
     return mounts.is_persisted(real, is_mounted)
 
@@ -112,6 +113,17 @@ def check(path, create=False):
         raise FolderError("outside")
     debug(f"[FOLDERS] Created {normalized}")
     return normalized
+
+
+def _check_storable(path):
+    """check(), para una ruta que se va a guardar en settings.json. Un nombre
+    que no es UTF-8 no cabe en un JSON, y no dejaría guardar ningún ajuste."""
+    path = check(path, create=True)
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        raise FolderError("invalid") from None
+    return path
 
 
 # ---------------------------------------------------------------------------
@@ -163,7 +175,7 @@ def set_kind_folder(kind, path):
     if path is None:
         chosen.pop(kind, None)
     else:
-        chosen[kind] = check(path, create=True)
+        chosen[kind] = _check_storable(path)
     settings.put("folders.paths", chosen)
     apply()
 
@@ -194,7 +206,7 @@ def favorites():
 
 def add_favorite(path):
     """Añade una favorita. Devuelve False si ya lo era."""
-    path = check(path, create=True)
+    path = _check_storable(path)
     stored = settings.favorite_folders()
     if path in stored:
         return False
@@ -223,13 +235,23 @@ def root_of(path):
     a `path`, o None si no está bajo ninguna."""
     best = None
     for root in known():
-        if _is_inside(path, root) and (best is None or len(root) > len(best)):
+        if is_inside(path, root) and (best is None or len(root) > len(best)):
             best = root
     return best
 
 
 def is_root(path):
     return path in known()
+
+
+def is_protected(path, roots=None):
+    """Si `path` es una carpeta de descarga o favorita, o lleva alguna dentro.
+
+    Los ajustes apuntan a ellas por su ruta: renombrarlas, moverlas o
+    eliminarlas desde /manage dejaba al bot guardando en una carpeta que ya no
+    existía. `roots` son las conocidas, para no volver a mirarlas por cada una.
+    """
+    return any(is_inside(root, path) for root in (known() if roots is None else roots))
 
 
 def subfolders(path):

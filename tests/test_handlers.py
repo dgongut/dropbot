@@ -31,9 +31,15 @@ EXPECTED_CALLBACKS = {
     b"(delcompressed|keepcompressed):(.+)",
     b"(send|senddelete|nosend):(.+)",
     b"cfg:(.+)",
+    b"fm:(.+)",
+    b"pk:(.+)",
+    b"arr:(.+)",
+    b"home:(.+)",
+    b"goto:(.+)",
+    b"noop",
 }
 
-EXPECTED_HANDLER_COUNT = 28
+EXPECTED_HANDLER_COUNT = 30
 
 
 def _pattern_of(event):
@@ -90,7 +96,7 @@ def test_cada_callback_esperado_tiene_handler(registered_handlers, pattern):
     lambda_filtered = [
         event for event, _ in registered_handlers if _pattern_of(event) is None
     ]
-    assert lambda_filtered, f"nadie atiende {pattern!r}"
+    assert pattern == b"cancel:" and lambda_filtered, f"nadie atiende {pattern!r}"
 
 
 def test_los_handlers_son_corrutinas(registered_handlers):

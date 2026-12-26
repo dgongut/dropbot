@@ -11,17 +11,37 @@ body{font:16px/1.32 -apple-system,"SF Pro Text",sans-serif;color:#fff;-webkit-fo
 .panel{position:relative;overflow:hidden;border-radius:28px;
  background:var(--panel)}
 .panel:before{content:"";position:absolute;left:-10%;right:-10%;bottom:-32%;height:62%;border-radius:50% 50% 0 0/34% 34% 0 0;background:var(--wave);opacity:.5}
-/* Un mensaje, con sus botones debajo */
-.b{position:relative;width:fit-content;max-width:100%;background:#1b2836;border-radius:18px;padding:9px 12px 9px;box-shadow:0 1px 1px #0003;font-size:15.5px}
+/* Un mensaje, con las etiquetas de uno rico como las enseña Telegram */
+.b{position:relative;width:fit-content;max-width:100%;background:#1b2836;border-radius:18px;padding:9px 12px 9px;box-shadow:0 1px 1px #0003;font-size:15.5px;overflow-wrap:anywhere}
 .b.me{margin-left:auto;background:var(--me);border-bottom-right-radius:6px;padding:7px 12px}
-.b.bot{border-bottom-left-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere}
-.m.keys .b{width:100%}
-.row{display:flex;gap:5px;margin-top:5px}
-.row div{flex:1 1 0;min-width:0;text-align:center;font-weight:600;font-size:14.5px;padding:9px 6px;border-radius:9px;background:#ffffff26;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.b.bot{border-bottom-left-radius:6px}
 .b.wide{width:100%}
 .t{float:right;margin:7px 0 -3px 10px;font-size:11px;color:#ffffff80;line-height:1.2}
 .me .t{margin-top:6px;color:#ffffffb0}
+.b h3{font-size:17.5px;line-height:1.22;margin:1px 0 5px}
+.b h4{font-size:16.5px;margin:1px 0 4px}
+.b p{margin:0 0 7px}
+.b ul{list-style:none;margin:0 0 7px}
+.b li{position:relative;padding:1px 0 1px 15px}
+.b li:before{content:"";position:absolute;left:3px;top:10.5px;width:4.5px;height:4.5px;border-radius:50%;background:#ffffff70}
+.b table{border-collapse:separate;border-spacing:0;width:100%;margin:2px 0 9px;font-size:14.5px;border:1px solid #ffffff1c;border-radius:9px;overflow:hidden}
+.b td{padding:5px 9px;vertical-align:middle}
+.b .labels td:first-child{white-space:nowrap}
+.b td[align=right]{text-align:right;white-space:nowrap}
+.b td+td{border-left:1px solid #ffffff14}
+.b tr:nth-child(odd) td{background:#ffffff0d}
 .b code{font:13.5px ui-monospace,"SF Mono",Menlo,monospace;color:var(--code)}
+.b pre{font:11.5px/1.45 ui-monospace,"SF Mono",Menlo,monospace;background:#0e1721;border-left:3px solid var(--accent);border-radius:7px;padding:8px 9px;white-space:pre-wrap;margin:6px 0 7px}
+.b details{margin:0 0 7px;border-top:1px solid #ffffff14;padding-top:7px}
+.b summary{list-style:none;display:flex;justify-content:space-between;align-items:center;font-weight:600;font-size:15px}
+.b summary:after{content:"";width:7px;height:7px;border:solid #ffffff80;border-width:0 1.8px 1.8px 0;transform:rotate(45deg) translate(-2px,-2px);margin-right:4px}
+.b a{color:var(--accent);text-decoration:none}
+tg-button-row{display:flex;gap:6px;margin-top:6px}
+tg-button{flex:1 1 0;min-width:0;text-align:center;font-weight:600;font-size:14.5px;padding:8.5px 6px;border-radius:11px;background:#ffffff17;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* Un botón en una tabla: un nombre que se abre, o el que copia lo que tiene al lado */
+.b td tg-button{display:inline;padding:0;background:none;font-weight:inherit;font-size:inherit;white-space:normal;color:var(--code)}
+tg-button[type=disabled]{color:#ffffff40}
+tg-button[style=success]{background:#2c9a57}tg-button[style=danger]{background:#cf433d}tg-button[style=primary]{background:#2a7fd6}
 .file{display:flex;align-items:center;gap:10px;font-weight:600;overflow-wrap:anywhere}
 .file:before{content:"";flex:none;width:40px;height:40px;border-radius:50%;background:#fff3 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23fff'%3E%3Cpath d='M7 3h7l5 5v12a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zm6.5 1.5V9H18z'/%3E%3C/svg%3E") center/22px no-repeat}
 .file small{display:block;font-weight:400;font-size:12.5px;color:#ffffffb0}
@@ -50,7 +70,7 @@ body{font:16px/1.32 -apple-system,"SF Pro Text",sans-serif;color:#fff;-webkit-fo
 .copy p{font-size:22px;line-height:1.4;margin-top:18px;color:#ffffffd9}
 /* Dos columnas de mensajes, para un apartado del README */
 .duo{width:900px}
-.duo .b.bot{width:100%}
+.duo .b{width:100%}
 .duo .in{position:relative;display:flex;gap:20px;align-items:center;height:100%;padding:26px 24px}
 .duo .col{flex:1 1 0;min-width:0;display:flex;flex-direction:column;gap:9px}
 /* Una columna, para una tabla con tres */
@@ -65,11 +85,12 @@ const SCREENS = DATA[language];
 const say = (es, en) => language == "es" ? es : en;
 
 function bot(name, time) {
-	const {text, rows} = SCREENS[name];
 	// Negros de por sí. Un iPhone en modo oscuro los pinta claros; Chrome no.
-	const light = html => html.replace(/➕|🎵|🎶/gu, icon => `<span class="mono">${icon}</span>`);
-	const keys = rows.map(row => `<div class="row">${row.map(label => `<div>${light(label)}</div>`).join("")}</div>`).join("");
-	return `<div class="m ${keys ? "keys" : ""}"><div class="b bot">${light(text)}<span class="t">${time}</span></div>${keys}</div>`;
+	let html = SCREENS[name].replace(/➕|🎵|🎶/gu, icon => `<span class="mono">${icon}</span>`);
+	const stamp = `<span class="t">${time}</span>`;
+	// Detrás del texto si acaba en uno, y en su propia línea debajo de lo demás.
+	html = html.endsWith("</p>") ? html.slice(0, -4) + stamp + "</p>" : html + stamp;
+	return `<div class="b bot ${/tg-button|<table/.test(html) ? "wide" : ""}">${html}<div style="clear:both"></div></div>`;
 }
 
 const me = (text, time) => `<div class="b me">${text}<span class="t">${time} ✓✓</span></div>`;
@@ -94,6 +115,9 @@ const pair = name => `<div class="panel duo"><div class="in">${PAIRS[name]().map
 function paint() {
 	const draw = html => {
 		document.body.innerHTML = html;
+		// Una columna de etiquetas no se parte; una de nombres, sí.
+		for (const table of document.querySelectorAll("table"))
+			if ([...table.rows].every(row => row.cells[0].textContent.length <= 24)) table.classList.add("labels");
 		return document.querySelector(".panel");
 	};
 	let panel;

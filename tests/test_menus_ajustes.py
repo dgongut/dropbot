@@ -10,14 +10,13 @@ todas las pantallas existen en los dos idiomas.
 import json
 
 import pytest
-from telethon.extensions import markdown
 
 import config
 import settings
 import stats
 import store
 from button_data import button_data
-from conftest import FORUM_TOPIC, REPO_ROOT, forum_reply_to
+from conftest import FORUM_TOPIC, REPO_ROOT, forum_reply_to, shown_text as _plain
 from utils import telegram_helpers
 
 ADMIN = 999
@@ -82,10 +81,6 @@ def _callbacks(buttons):
     return [button_data(button) for button in _all_buttons(buttons)]
 
 
-def _plain(text):
-    return markdown.parse(text)[0]
-
-
 def _on_disk(config_dir):
     path = config_dir / "settings.json"
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
@@ -127,7 +122,8 @@ def _edits(sent_messages):
 
 
 def _marked(buttons):
-    return [button_data(b) for b in _all_buttons(buttons) if b.text.startswith("✅ ")]
+    """Los que se ven en verde: lo elegido, o lo activado."""
+    return [button_data(b) for b in _all_buttons(buttons) if b.style.bg_success]
 
 
 def _picker_cases():
@@ -155,18 +151,18 @@ class TestPantallas:
         for button in _all_buttons(buttons):
             assert button.text.strip() and "MISSING" not in button.text
             data = button_data(button)
-            # Todo es de los ajustes, menos la vuelta al menú principal
-            assert data.startswith(b"cfg:") or data == b"home:main"
+            # Todo es de los ajustes, menos cerrar y la vuelta al menú principal
+            assert data.startswith(b"cfg:") or data in (b"home:main", b"close")
             assert len(data) <= CALLBACK_DATA_LIMIT
         # Siempre se puede salir
-        assert b"cfg:close" in _callbacks(buttons)
+        assert b"close" in _callbacks(buttons)
 
     @pytest.mark.parametrize("screen,back", sorted(EXPECTED_BACK.items()))
     def test_el_boton_de_atras_lleva_a_su_pantalla(self, screens, screen, back):
         _, buttons = screens.build_screen(screen)
 
         last_row = [button_data(b) for b in buttons[-1]]
-        assert last_row == [f"cfg:{back}".encode(), b"cfg:close"]
+        assert last_row == [f"cfg:{back}".encode(), b"close"]
 
     @pytest.mark.parametrize("screen,back", sorted(EXPECTED_BACK.items()))
     def test_la_pantalla_de_atras_vuelve_a_ofrecer_la_de_partida(self, screens, screen, back):
@@ -178,7 +174,7 @@ class TestPantallas:
     def test_la_principal_vuelve_al_menu_del_bot(self, screens):
         _, buttons = screens.build_main()
 
-        assert [button_data(b) for b in buttons[-1]] == [b"home:main", b"cfg:close"]
+        assert [button_data(b) for b in buttons[-1]] == [b"home:main", b"close"]
 
     def test_una_pantalla_desconocida_es_la_principal(self, screens):
         assert screens.build_screen("inventada") == screens.build_main()
@@ -196,7 +192,9 @@ class TestPantallas:
     def test_los_valores_se_reparten_por_filas(self, screens, field, per_row):
         _, buttons = screens.build_picker(field)
 
-        value_rows = buttons[:-1]
+        # «Por defecto» no cabe al lado de los números: va en su propia fila
+        value_rows = [row for row in buttons[:-1] if button_data(row[0]) != b"cfg:set:q:def"]
+        assert len(value_rows) == len(buttons) - 1 - (field == "q")
         assert all(len(row) <= per_row for row in value_rows)
         assert len(value_rows[0]) == min(per_row, len(screens._choices(field)))
 
@@ -293,10 +291,9 @@ class TestEstadisticas:
         assert screens.get_text("settings_telemetry_forced_env", "settings") not in text
         assert not any(d.startswith(b"cfg:set:tel:") for d in _callbacks(buttons))
 
-    @pytest.mark.parametrize("on,label,data", [(True, "✅", b"cfg:set:tel:0"),
-                                               (False, "❌", b"cfg:set:tel:1")])
+    @pytest.mark.parametrize("on,data", [(True, b"cfg:set:tel:0"), (False, b"cfg:set:tel:1")])
     def test_sin_bloqueo_el_interruptor_refleja_el_estado(
-        self, screens, monkeypatch, on, label, data
+        self, screens, monkeypatch, on, data
     ):
         monkeypatch.setattr(stats, "forced_off", lambda: None)
         settings.put("telemetry", on)
@@ -304,16 +301,14 @@ class TestEstadisticas:
         _, buttons = screens.build_telemetry()
 
         toggle = _all_buttons(buttons)[0]
-        assert toggle.text.startswith(label) and button_data(toggle) == data
+        assert button_data(toggle) == data and bool(toggle.style.bg_success) is on
 
     def test_la_principal_muestra_si_estan_activas(self, screens, monkeypatch):
         monkeypatch.setattr(stats, "forced_off", lambda: None)
-        row = lambda: next(b for b in _all_buttons(screens.build_main()[1])  # noqa: E731
-                           if button_data(b) == b"cfg:tel").text
 
-        assert row() == screens.get_text("settings_row_telemetry", "✅")
+        assert b"cfg:tel" in _marked(screens.build_main()[1])
         settings.put("telemetry", False)
-        assert row() == screens.get_text("settings_row_telemetry", "❌")
+        assert b"cfg:tel" not in _marked(screens.build_main()[1])
 
     @pytest.mark.parametrize("data", [b"cfg:set:tel:2", b"cfg:set:tel:", b"cfg:set:tel:1"])
     def test_un_valor_raro_o_el_mismo_no_cambia_nada(
@@ -351,7 +346,7 @@ class TestEstadisticas:
         body = text.split("```\n", 1)[1].rsplit("\n```", 1)[0]
         payload = json.loads(body)
         assert payload["project"] == "dropbot" and "metrics" in payload
-        assert _callbacks(kwargs["buttons"]) == [b"cfg:close"]
+        assert _callbacks(kwargs["buttons"]) == [b"close"]
         assert kwargs.get("link_preview") is False
 
     def test_en_un_foro_lo_que_se_envia_va_al_tema_del_boton(
@@ -491,7 +486,7 @@ class TestNavegacion:
         assert (text, _callbacks(kwargs["buttons"])) == \
             (screens.build_screen(screen)[0], _callbacks(screens.build_screen(screen)[1]))
 
-    def test_cerrar_borra_el_mensaje(self, screens, run_async, sent_messages, config_dir):
+    def test_el_cerrar_de_un_mensaje_de_antes_borra_el_mensaje(self, screens, run_async, sent_messages, config_dir):
         _press(screens, run_async, b"cfg:close")
 
         assert [kind for kind, _, _ in sent_messages] == ["delete"]

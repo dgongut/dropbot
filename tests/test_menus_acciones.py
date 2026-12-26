@@ -2,8 +2,7 @@
 
 Cada test registra sus ficheros en `pending_file_actions` como lo haría
 /manage y pulsa los botones llamando al handler. Se comprueba lo que queda en
-disco, lo que se le enseña al usuario (con el Markdown ya interpretado por
-Telethon) y el estado que se deja atrás.
+disco, lo que se le enseña al usuario (el texto ya sin sus marcas) y el estado que se deja atrás.
 
 El pipeline de envío a Telegram (`_send_file_fast`, la conversión, los
 metadatos y la miniatura) se sustituye por dobles que anotan sus llamadas.
@@ -24,7 +23,7 @@ from telethon.tl.types import (
 
 import settings
 from button_data import button_data
-from conftest import FORUM_CHAT_ID, FORUM_TOPIC, forum_reply_to
+from conftest import FORUM_CHAT_ID, FORUM_TOPIC, forum_reply_to, shown_text as _plain
 
 TELEGRAM_TEXT_LIMIT = 4096
 CALLBACK_DATA_LIMIT = 64
@@ -34,10 +33,6 @@ ADMIN = 999
 # ---------------------------------------------------------------------------
 # Utilidades
 # ---------------------------------------------------------------------------
-
-def _plain(text):
-    return markdown.parse(text)[0]
-
 
 def _payloads(sent_messages):
     return [button_data(button)
@@ -56,6 +51,7 @@ class _Callback:
 
     def __init__(self, groups, sender_id=ADMIN, query_id=10_000, message_id=1, chat_id=42):
         self.id = query_id
+        self.is_private = chat_id > 0
         self.message_id = message_id
         self.chat_id = chat_id
         self.sender_id = sender_id
@@ -94,15 +90,15 @@ class _Reply:
 
 @pytest.fixture
 def manage(quiet_manage):
-    for state in (quiet_manage.pending_file_actions, quiet_manage.pending_renames,
-                  quiet_manage.sending_files,
-                  quiet_manage.deleted_file_ids, quiet_manage.manage_trails):
-        state.clear()
+    from state import _pressed, manage_trails
+
+    registries = (quiet_manage.pending_file_actions, quiet_manage.pending_renames,
+                  quiet_manage.sending_files, _pressed, manage_trails)
+    for registry in registries:
+        registry.clear()
     yield quiet_manage
-    for state in (quiet_manage.pending_file_actions, quiet_manage.pending_renames,
-                  quiet_manage.sending_files,
-                  quiet_manage.deleted_file_ids, quiet_manage.manage_trails):
-        state.clear()
+    for registry in registries:
+        registry.clear()
 
 
 @pytest.fixture
@@ -160,12 +156,12 @@ class TestAcciones:
         assert "2.00 KB" in plain
         assert str(downloads) in plain
         assert _payloads(sent_messages) == [
-            b"rename:f1", b"delete:f1", b"fm:mv:f1", b"download:f1", b"fm:r", b"close"]
+            b"rename:f1", b"fm:mv:f1", b"download:f1", b"delete:f1", b"fm:r", b"close"]
 
     def test_una_carpeta_muestra_el_tamano_de_su_contenido(
         self, manage, downloads, register, sent_messages, run_async
     ):
-        folder = downloads / "Temporada 1"
+        folder = downloads / "Fotos"
         (folder / "sub").mkdir(parents=True)
         (folder / "a.mkv").write_bytes(b"\0" * 1024)
         (folder / "sub" / "b.mkv").write_bytes(b"\0" * 1024)
@@ -175,9 +171,9 @@ class TestAcciones:
 
         [text] = _texts(sent_messages)
         assert "📁" in text and "2.00 KB" in _plain(text)
-        # Una carpeta, además, se abre y se renombra entera
-        assert _payloads(sent_messages) == [
-            b"fm:o:f1", b"rename:f1", b"delete:f1", b"fm:mv:f1", b"fm:ra:f1", b"fm:r", b"close"]
+        assert manage.get_text("item_contents_figures", 1, 2) in text
+        # Sin nada que renombrar dentro no se ofrece hacerlo
+        assert _payloads(sent_messages) == [b"rename:f1", b"fm:mv:f1", b"delete:f1", b"fm:r", b"close"]
 
     def test_el_tamano_de_una_carpeta_se_calcula_fuera_del_event_loop(
         self, manage, downloads, register, sent_messages, run_async, monkeypatch
@@ -190,13 +186,13 @@ class TestAcciones:
         (folder / "a.mkv").write_bytes(b"\0" * 1024)
         file_id = register(folder)
         threads = []
-        real_size = manage.get_directory_size
+        real_size = manage.fileops.tree_size
 
-        def get_directory_size(path):
+        def tree_size(path):
             threads.append(threading.get_ident())
             return real_size(path)
 
-        monkeypatch.setattr(manage, "get_directory_size", get_directory_size)
+        monkeypatch.setattr(manage.fileops, "tree_size", tree_size)
         _press(manage, run_async, "handle_file_action", file_id)
 
         assert threads and threading.get_ident() not in threads
@@ -250,8 +246,8 @@ class TestAcciones:
 
         [(_, text, kwargs)] = sent_messages
         labels = [b.text for row in kwargs["buttons"] for b in row]
-        assert "archivo" not in text
-        for spanish in ("Renombrar", "Eliminar", "Descargar", "Descomprimir"):
+        assert "Tamaño" not in text
+        for spanish in ("Escribir", "Eliminar", "Enviar", "Descomprimir"):
             assert not any(spanish in label for label in labels), labels
 
 
@@ -531,12 +527,12 @@ class TestDescargar:
         _press(manage, run_async, "handle_download_file", file_id)
 
         assert pipeline.sent == []
-        assert _texts(sent_messages) == [manage.get_text("error_file_not_found")]
+        assert _texts(sent_messages) == [manage.get_text("error_item_not_found")]
 
     def test_un_id_desconocido_avisa(self, manage, pipeline, sent_messages, run_async):
         _press(manage, run_async, "handle_download_file", b"999_12345")
 
-        assert _texts(sent_messages) == [manage.get_text("error_file_not_found")]
+        assert _texts(sent_messages) == [manage.get_text("error_item_not_found")]
 
     def test_si_falla_el_envio_avisa_y_limpia_los_temporales(
         self, manage, pipeline, downloads, register, sent_messages, run_async, tmp_path
@@ -806,9 +802,9 @@ class TestBorrar:
         _press(manage, run_async, "handle_delete_file", file_id)
 
         [text] = _texts(sent_messages)
-        assert manage.get_text("confirm_delete_folder_warning") in text
+        assert manage.get_text("delete_warning_folder") in text
         assert folder.exists() and (folder / "a.jpg").exists()
-        assert _payloads(sent_messages) == [b"confirmdelete:f1", b"fileact:f1"]
+        assert _payloads(sent_messages) == [b"confirmdelete:f1", b"fileact:f1", b"close"]
 
     def test_pedir_borrar_algo_que_ya_no_esta_avisa(
         self, manage, downloads, register, sent_messages, run_async
@@ -817,7 +813,7 @@ class TestBorrar:
 
         _press(manage, run_async, "handle_delete_file", file_id)
 
-        assert _texts(sent_messages) == [manage.get_text("error_item_not_found_short")]
+        assert _texts(sent_messages) == [manage.get_text("error_item_not_found")]
 
     def test_cancelar_vuelve_a_las_acciones_sin_borrar(
         self, manage, downloads, register, sent_messages, run_async
@@ -895,8 +891,10 @@ class TestBorrar:
         tomaba por un doble toque, y se quedaba preguntando sin respuesta."""
         target = downloads / "informe.pdf"
         target.write_bytes(b"\0")
-        file_id = manage.register_manage_action(str(target))
-        assert manage.register_manage_action(str(target)) == file_id
+        from state import register_manage_action
+
+        file_id = register_manage_action(str(target))
+        assert register_manage_action(str(target)) == file_id
 
         run_async(manage.handle_confirm_delete(_Callback((file_id.encode(),), message_id=1)))
         run_async(manage.handle_confirm_delete(_Callback((file_id.encode(),), message_id=2, chat_id=43)))
@@ -904,12 +902,12 @@ class TestBorrar:
         assert not target.exists()
         first, second = _texts(sent_messages)
         assert "informe.pdf" in _plain(first)
-        assert second == manage.get_text("error_item_not_found_short")
+        assert second == manage.get_text("error_item_not_found")
 
     def test_un_boton_de_antes_de_reiniciar_avisa(self, manage, sent_messages, run_async):
         _press(manage, run_async, "handle_confirm_delete", b"m7_12345")
 
-        assert _texts(sent_messages) == [manage.get_text("error_item_not_found_short")]
+        assert _texts(sent_messages) == [manage.get_text("error_item_not_found")]
 
     def test_una_carpeta_se_borra_fuera_del_event_loop(
         self, manage, downloads, register, sent_messages, run_async, monkeypatch
@@ -1022,7 +1020,7 @@ class TestBorrar:
 
         _press(manage, run_async, "handle_delete_file", file_id)
 
-        assert "esta archivo" not in _texts(sent_messages)[0]
+        assert "este archivo" in _texts(sent_messages)[0]
 
     def test_el_borrado_de_una_carpeta_concuerda_en_espanol(
         self, manage, downloads, register, sent_messages, run_async, config_dir
@@ -1031,10 +1029,9 @@ class TestBorrar:
         folder.mkdir()
         file_id = register(folder)
 
-        _press(manage, run_async, "handle_confirm_delete", file_id)
+        _press(manage, run_async, "handle_delete_file", file_id)
 
-        text = _texts(sent_messages)[0]
-        assert "Carpeta eliminado" not in text and "El carpeta" not in text
+        assert "esta carpeta" in _texts(sent_messages)[0]
 
     def test_en_ingles_el_borrado_sale_en_ingles(
         self, manage, downloads, register, sent_messages, run_async, config_dir
@@ -1085,8 +1082,8 @@ class TestRenombrar:
         _ask_rename(manage, run_async, b"f1")
 
         [text] = _texts(sent_messages)
-        assert manage.get_text("rename_include_extension") in text
-        assert "original.mkv" in _plain(text)
+        assert manage.get_text("rename_ask_file", "original.mkv") in text
+        assert "con extensión" in text
         assert _payloads(sent_messages) == [b"fileact:f1"]
 
     def test_la_peticion_de_una_carpeta_no_habla_de_extension(
@@ -1098,7 +1095,9 @@ class TestRenombrar:
 
         _ask_rename(manage, run_async, file_id)
 
-        assert manage.get_text("rename_include_extension") not in _texts(sent_messages)[0]
+        [text] = _texts(sent_messages)
+        assert manage.get_text("rename_ask_folder", "Carpeta") in text
+        assert "extensión" not in text
 
     def test_pedir_renombrar_algo_que_no_esta_avisa(
         self, manage, downloads, register, sent_messages, run_async
@@ -1107,7 +1106,7 @@ class TestRenombrar:
 
         _ask_rename(manage, run_async, file_id)
 
-        assert _texts(sent_messages) == [manage.get_text("error_item_not_found_short")]
+        assert _texts(sent_messages) == [manage.get_text("error_item_not_found")]
         assert manage.pending_renames == {}
 
     def test_renombra_en_el_mismo_mensaje_y_limpia_la_espera(
@@ -1127,7 +1126,19 @@ class TestRenombrar:
         # otro hacía saltar el chat, y con la sugerencia no pasaba
         assert [kind for kind, _, _ in sent_messages] == ["edit"]
         assert "nuevo nombre.mkv" in _plain(sent_messages[-1][1])
-        assert _payloads(sent_messages) == [b"fm:r", b"close"]
+        # Y «Volver» es a su ficha, que ya enseña el nombre nuevo
+        assert _payloads(sent_messages) == [b"fileact:f1", b"close"]
+
+    @pytest.mark.parametrize("word", ["cancelar", "Cancel", "/cancel"])
+    def test_escribir_cancelar_vuelve_a_la_ficha(self, manage, target, sent_messages, run_async, word):
+        _ask_rename(manage, run_async, b"f1")
+
+        reply = _answer(manage, run_async, word)
+
+        assert target.exists() and reply.deleted
+        assert manage.pending_renames == {}
+        assert "original.mkv" in _plain(sent_messages[-1][1])
+        assert b"rename:f1" in _payloads(sent_messages[-1:])
 
     def test_se_puede_cambiar_o_quitar_la_extension(self, manage, target, run_async):
         _ask_rename(manage, run_async, b"f1")
@@ -1167,7 +1178,6 @@ class TestRenombrar:
 
         assert sorted(os.listdir(downloads)) == before
         assert target.read_bytes() == b"contenido"
-        assert manage.get_text("rename_invalid_title") in sent_messages[-1][1]
         assert manage.get_text("rename_invalid_chars") in sent_messages[-1][1]
         # Se dice en el propio aviso y se sigue esperando otro nombre: antes
         # había que volver a la ficha y pulsar Renombrar otra vez
@@ -1270,7 +1280,7 @@ class TestRenombrar:
         _answer(manage, run_async, "otro.mkv")
 
         assert not (target.parent / "otro.mkv").exists()
-        assert sent_messages[-1][1] == manage.get_text("error_file_gone")
+        assert sent_messages[-1][1] == manage.get_text("error_item_not_found")
 
     @pytest.mark.parametrize("name", [
         "x" * 300 + ".mkv",
@@ -1314,8 +1324,7 @@ class TestRenombrar:
 
         assert target.read_bytes() == b"contenido"
         text = sent_messages[-1][1]
-        assert manage.get_text("rename_error_title") in text
-        assert "Permission denied" in _plain(text)
+        assert text == manage.get_text("rename_error", manage.md_code("Permission denied"))
         assert str(target.parent) not in _plain(text), "las rutas pueden ser muy largas"
         assert manage.pending_renames == {}
 
@@ -1531,8 +1540,8 @@ class TestRenombrar:
         assert reply.deleted and manage.pending_renames == {}
 
     @pytest.mark.parametrize("answer, outcome", [
-        ("nuevo.mkv", "rename_success_desc_file"),
-        (".oculto.mkv", "rename_invalid_chars"),
+        ("nuevo.mkv", "✏️ Renombrado a **nuevo.mkv**"),
+        (".oculto.mkv", "❌ El nombre no puede"),
     ])
     def test_en_un_foro_el_resultado_va_al_tema(
         self, manage, target, sent_messages, run_async, answer, outcome
@@ -1549,7 +1558,7 @@ class TestRenombrar:
 
         assert reply.deleted
         [(kind, text, kwargs)] = [message for message in sent_messages if message[0] != "delete"]
-        assert manage.get_text(outcome) in text
+        assert outcome.replace("*", "") in _plain(text)
         assert kind == "edit"
 
     def test_si_no_se_pueden_borrar_los_mensajes_renombra_igual(
@@ -1576,6 +1585,9 @@ class TestRenombrar:
 
         assert rename_filter(_Reply("nuevo.mkv")) is True
         assert rename_filter(_Reply("/start")) is False
+        # Salvo el que lo cancela, que en un grupo llega con el @ del bot
+        assert rename_filter(_Reply("/cancel")) is True
+        assert rename_filter(_Reply("/cancelar@DropBot")) is True
         assert rename_filter(_Reply("nuevo.mkv", sender_id=1)) is False
 
     def test_el_filtro_no_captura_ficheros_ni_enlaces(self, manage, target, run_async):
@@ -1639,21 +1651,21 @@ class TestRenombrar:
         assert os.listdir(downloads) == ["café.mp3"]
         text = sent_messages[-1][1]
         text.encode("utf-8")  # lo que hace Telethon al enviarlo
-        assert "caf\\xe9.mp3" in _plain(text) and "café.mp3" in _plain(text)
+        assert "café.mp3" in _plain(text)
 
     @pytest.mark.parametrize("name", ["notas``final`.txt", "tres```seguidas.txt", "acaba`"])
     def test_un_nombre_copiado_del_mensaje_no_arrastra_espacios_invisibles(
         self, manage, target, downloads, run_async, name
     ):
         """md_code separa algunas comillas invertidas con un espacio de ancho
-        cero: al copiar el nombre del mensaje viaja con él y acababa en el disco."""
+        cero: al copiar el nombre del mensaje viajaba con él y acababa en el
+        disco. El mensaje que se manda ya no los lleva."""
         from basic import md_code
 
+        assert "\u200b" in md_code(name)
         _ask_rename(manage, run_async, b"f1")
-        copied = _plain(md_code(name))
-        assert "\u200b" in copied
 
-        _answer(manage, run_async, copied)
+        _answer(manage, run_async, _plain(md_code(name)))
 
         assert os.listdir(downloads) == [name]
 
@@ -1667,8 +1679,7 @@ class TestRenombrar:
 
         _answer(manage, run_async, "Nueva")
 
-        text = sent_messages[-1][1]
-        assert "Carpeta renombrado" not in text and "El carpeta" not in text
+        assert "Carpeta renombrada a" in sent_messages[-1][1]
 
     def test_en_ingles_el_renombrado_sale_en_ingles(
         self, manage, target, sent_messages, run_async, config_dir
@@ -1698,13 +1709,40 @@ class TestCerrar:
 
         assert [kind for kind, _, _ in sent_messages] == ["delete"]
 
+    @pytest.mark.parametrize("too_old", [False, True])
+    def test_uno_de_mas_de_48_horas_se_queda_sin_botones(self, manage, run_async, monkeypatch, too_old):
+        """Telegram no deja borrarlo: el toque no hacía nada."""
+        from telethon.errors import MessageDeleteForbiddenError
+
+        from utils import telegram_helpers
+
+        done = []
+
+        async def delete(message, wait_for_result=False):
+            assert wait_for_result, "sin esperar no se sabe si se ha borrado"
+            if too_old:
+                raise MessageDeleteForbiddenError(None)
+            done.append("borrado")
+
+        async def edit(message, text, **kwargs):
+            done.append((text, kwargs.get("buttons")))
+
+        monkeypatch.setattr(telegram_helpers, "safe_delete", delete)
+        monkeypatch.setattr(telegram_helpers, "safe_edit", edit)
+
+        run_async(telegram_helpers.remove_message(_Callback(())))
+
+        assert done == ([(manage.get_text("closed"), None)] if too_old else ["borrado"])
+
     def test_olvida_el_rastro_de_ese_mensaje(self, manage, run_async):
-        manage.nav_visit(_Callback((), message_id=5), "fm:r")
-        manage.nav_visit(_Callback((), message_id=6), "fm:r")
+        from state import manage_trails
+
+        manage.trail.start(_Callback((), message_id=5), "fm:r")
+        manage.trail.start(_Callback((), message_id=6), "fm:r")
 
         run_async(manage.handle_close(_Callback((), message_id=5)))
 
-        assert list(manage.manage_trails) == [(42, 6)]
+        assert list(manage_trails) == [(42, 6)]
 
     def test_un_no_admin_no_cierra_nada(self, manage, sent_messages, run_async):
         run_async(manage.handle_close(_Callback((), sender_id=1)))

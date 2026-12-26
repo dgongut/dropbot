@@ -90,7 +90,7 @@ pickers = {}
 pending_inputs = {}
 
 # Lo que se enseñó antes de confirmar una acción sobre varios elementos, para
-# hacer exactamente eso y no lo que haya al pulsar: {(usuario, clave): datos}
+# hacer exactamente eso y no lo que haya al pulsar: {id corto: datos}
 confirmations = {}
 
 # Por dónde se ha ido en cada mensaje de /manage o /find, para que «Volver»
@@ -140,9 +140,46 @@ def was_claimed(registry, key):
     return (id(registry), key) in _claimed
 
 
-def unclaim(registry, key):
-    """La clave vuelve a estar pendiente (una confirmación que se pide otra vez)."""
-    _claimed.discard((id(registry), key))
+def forget_questions(message):
+    """Deja de esperar el texto que pedía ese mensaje.
+
+    Se llama al repintarlo o borrarlo: ya no lo pide. Sin esto, tras cancelar o
+    seguir por otro botón, el siguiente texto que escribiera el usuario se
+    tomaba por la respuesta. Lo que pidan otros mensajes sigue esperando.
+    """
+    # En un botón, .id es el de la consulta y .message_id el de su mensaje
+    message_id = getattr(message, "message_id", None) or getattr(message, "id", None)
+    where = (getattr(message, "chat_id", None), message_id)
+    for user_id, waiting in list(pending_renames.items()):
+        waiting[:] = [request for request in waiting if (request["chat_id"], request["message_id"]) != where]
+        if not waiting:
+            del pending_renames[user_id]
+    for user_id, request in list(pending_inputs.items()):
+        if (request["chat_id"], request["message_id"]) == where:
+            del pending_inputs[user_id]
+
+
+# Los botones de acción ya pulsados: {(chat, mensaje, acción)}
+_pressed = set()
+
+
+def offer_button(event, action):
+    """El mensaje de `event` enseña un botón que hace algo una sola vez."""
+    _pressed.discard((event.chat_id, getattr(event, "message_id", None), action))
+
+
+def press_button(event, action):
+    """Si es la primera vez que se pulsa desde que se enseñó.
+
+    El segundo toque de un doble toque llega con lo pedido ya hecho, y su «no
+    encontrado» tapaba el resultado. Se mira por mensaje: la misma acción en
+    otro mensaje es otra pulsación.
+    """
+    key = (event.chat_id, getattr(event, "message_id", None), action)
+    if key in _pressed:
+        return False
+    _pressed.add(key)
+    return True
 
 
 def repoint(old_path, new_path):

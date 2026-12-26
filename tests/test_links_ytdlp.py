@@ -21,7 +21,7 @@ import pytest
 
 import settings
 from button_data import button_data
-from conftest import FORUM_TOPIC
+from conftest import FORUM_TOPIC, shown_text
 from proc_helpers import alive, install_fake, wait_until
 
 URL = "https://www.youtube.com/watch?v=abc"
@@ -320,7 +320,7 @@ class TestTemaDelForo:
                 if kind not in ("edit", "delete")]
 
     @pytest.mark.parametrize("auto_send, then", [
-        ("ASK", ("upload_asking",)),
+        ("ASK", ("upload_asking", "Mi_video.mp4")),
         ("SEND", ("sending", "Mi_video.mp4")),
     ])
     def test_lo_que_se_dice_al_acabar_va_al_tema_del_boton(
@@ -336,7 +336,7 @@ class TestTemaDelForo:
 
         answers = self._answers(sent_messages)
         assert "Descarga completada" in answers[0][1]
-        assert answers[1][1] == links.bot.get_text(*then)
+        assert shown_text(answers[1][1]) == shown_text(links.bot.get_text(*then))
         assert [(kind, kwargs["reply_to"]) for kind, _, kwargs in answers] == [("send_message", FORUM_TOPIC)] * 2
 
     def test_el_aviso_de_la_playlist_va_al_tema_del_boton(

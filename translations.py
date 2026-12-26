@@ -97,14 +97,19 @@ def get_text(key: str, *args) -> str:
 	# Un hueco escrito como `$1` en la traducción es un nombre que va como
 	# código: se rellena con md_code, que lo deja igual que antes salvo cuando
 	# el nombre trae una comilla invertida, que cerraba el bloque y lo mutilaba
+	#
+	# Y un número con lo que cuenta se escribe "$1{archivo|archivos}", uno o
+	# varios: "1 archivo", "3 archivos"
 	if args:
 		numbers = "|".join(str(i) for i in range(len(args), 0, -1))
-		pattern = re.compile(rf"`\$({numbers})`|\$({numbers})")
+		pattern = re.compile(rf"`\$({numbers})`|\$({numbers})(?:\{{([^|{{}}]*)\|([^|{{}}]*)\}})?")
 
 		def fill(match):
-			if match.group(1):
-				return md_code(args[int(match.group(1)) - 1])
-			return str(args[int(match.group(2)) - 1])
+			code, plain, one, many = match.groups()
+			if code:
+				return md_code(args[int(code) - 1])
+			value = str(args[int(plain) - 1])
+			return value if one is None else f"{value} {one if value == '1' else many}"
 
 		translated_text = pattern.sub(fill, translated_text)
 

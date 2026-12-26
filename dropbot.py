@@ -21,7 +21,7 @@ import time
 import json
 import warnings
 from urllib.parse import urlparse, unquote, urljoin, urlsplit, urlunsplit
-from telethon import TelegramClient, errors, events, functions, types, Button
+from telethon import errors, events, functions, types, Button
 from telethon.errors import InvalidBufferError
 from telethon.tl.types import (
     BotCommand, Document, Photo,
@@ -59,8 +59,10 @@ from utils.file_helpers import (
     reserve_unique_path, copy_and_remove, move_to_unique_path, check_writable,
     PARTIAL_SUFFIX, partial_name, remove_partial_files, remove_partial_extractions,
 )
-from utils import fast_telethon
+from utils import fast_telethon, rich_text, unfinished
+from utils.buttons import DELETE
 from utils.limiter import ResizableLimiter
+from utils.rich_client import RichTelegramClient
 from utils import telegram_helpers
 from utils.telegram_helpers import (
     safe_edit, safe_reply, safe_respond, safe_answer,
@@ -72,6 +74,7 @@ from handlers import files as files_handlers
 from handlers import home as home_handlers
 from handlers import inputs as input_handlers
 from handlers import manage as manage_handlers
+from handlers import pages as page_handlers
 from handlers import picker as picker_handlers
 from handlers import settings as settings_handlers
 from services.donors_service import print_donors
@@ -102,7 +105,7 @@ logger = log_module.setup_logger(
 
 from logger import debug, info, warning, error
 
-VERSION = "4.1.5"
+VERSION = "4.2.0"
 
 warnings.filterwarnings('ignore', message='Using async sessions support is an experimental feature')
 
@@ -178,10 +181,11 @@ except Exception as e:
     os.makedirs(TEMP_DIR, exist_ok=True)
 
 # Lo que llega por Telegram, las copias a destino y lo que se descomprime desde
-# /manage se escriben en ocultos dentro de cada carpeta de descarga: quitar los
-# que dejara una parada a mitad. Solo los de este bot (ver partial_name): los
-# de otro que comparta las carpetas pueden estar escribiéndose ahora
-for path in set(DOWNLOAD_PATHS.values()) | {DOWNLOAD_PATH}:
+# /manage se escriben en ocultos dentro de cada carpeta de descarga, o de la
+# que se eligiera al mover: quitar los que dejara una parada a mitad. Solo los
+# de este bot (ver partial_name): los de otro que comparta las carpetas pueden
+# estar escribiéndose ahora
+for path in {*DOWNLOAD_PATHS.values(), DOWNLOAD_PATH, *unfinished.left_by_last_run()}:
     remove_partial_files(path)
     remove_partial_extractions(path)
 
@@ -251,8 +255,8 @@ def session_path():
 # conectar, catch_up pide lo que llegó con el bot parado (un reinicio, una
 # actualización) desde donde se quedó la sesión; antes se perdía sin avisar.
 # Se conecta en main(), cuando ya están registrados todos los handlers
-bot = TelegramClient(session_path(), TELEGRAM_API_ID, TELEGRAM_API_HASH,
-                     connection_retries=-1, retry_delay=5, catch_up=True)
+bot = RichTelegramClient(session_path(), TELEGRAM_API_ID, TELEGRAM_API_HASH,
+                         connection_retries=-1, retry_delay=5, catch_up=True)
 
 def progress_update_interval():
     """Segundos entre ediciones de un mensaje de progreso.
@@ -1132,76 +1136,6 @@ async def download_media(event, status_message=None):
         active_tasks.pop(task_key(event), None)
         debug(f"[DOWNLOAD] Cleaned up active task for event.id={event.id}")
 
-def get_extraction_message_and_buttons(extract_result, filename, extracted_path, file_id):
-    """
-    Genera mensajes y botones consistentes para los resultados de extracción.
-
-    Args:
-        extract_result: Resultado de extract_file() (True, False, "missing_parts",
-            "corrupted", "password", "no_space")
-        filename: Nombre del archivo comprimido
-        extracted_path: Ruta donde se extrajo (o intentó extraer)
-        file_id: ID del archivo en pending_file_actions (el de /manage)
-
-    Returns:
-        tuple: (mensaje, botones)
-    """
-    if extract_result == True:
-        # Extracción exitosa
-        msg = f"✅ **{get_text('extraction_success_title')}**\n\n"
-        msg += f"📄 **{get_text('extraction_file')}:** {md_code(filename)}\n"
-        msg += f"📁 **{get_text('extraction_folder')}:** {md_code(os.path.basename(extracted_path))}\n\n"
-        msg += get_text('extraction_ask_delete')
-
-        buttons = [
-            [
-                Button.inline(f"🗑️ {get_text('extraction_delete_compressed')}", data=f"delcompressed:{file_id}"),
-                Button.inline(f"💾 {get_text('extraction_keep_compressed')}", data=f"keepcompressed:{file_id}")
-            ],
-            [
-                Button.inline(get_text("button_back_to_manage"), data="fm:r"),
-                Button.inline(get_text("button_close"), data="close")
-            ]
-        ]
-        return msg, buttons
-
-    if extract_result == "missing_parts":
-        # Faltan partes del archivo RAR
-        msg = f"❌ **{get_text('extraction_missing_parts_title')}**\n\n"
-        msg += f"📄 {md_code(filename)}\n\n"
-        msg += get_text('extraction_missing_parts_desc')
-
-    elif extract_result == "corrupted":
-        # Archivo corrupto o incompleto
-        msg = f"❌ **{get_text('extraction_corrupted_title')}**\n\n"
-        msg += f"📄 {md_code(filename)}\n\n"
-        msg += get_text('extraction_corrupted_desc')
-
-    elif extract_result == "password":
-        # Cifrado: el bot no tiene forma de pedir la contraseña
-        msg = f"❌ **{get_text('extraction_password_title')}**\n\n"
-        msg += f"📄 {md_code(filename)}\n\n"
-        msg += get_text('extraction_password_desc')
-
-    elif extract_result == "no_space":
-        # Lo descomprimido no cabe en el disco
-        msg = f"❌ **{get_text('extraction_no_space_title')}**\n\n"
-        msg += f"📄 {md_code(filename)}\n\n"
-        msg += get_text('extraction_no_space_desc')
-
-    else:
-        # Error general en la extracción
-        msg = f"❌ **{get_text('extraction_error_title')}**\n\n"
-        msg += f"📄 {md_code(filename)}\n\n"
-        msg += get_text('extraction_error_desc')
-
-    # Tras un fallo el comprimido sigue ahí: se puede volver a su ficha
-    buttons = [[
-        Button.inline(get_text("button_back_to_manage"), data=f"fileact:{file_id}"),
-        Button.inline(get_text("button_close"), data="close")
-    ]]
-    return msg, buttons
-
 # Extensión de un audio que llega sin nombre, según su tipo MIME. Las notas de
 # voz son audio/ogg (Opus) y se guardaban como .mp3. Solo extensiones de
 # EXTENSIONS_AUDIO: con la .oga que da mimetypes, /manage lo enviaría como
@@ -1284,13 +1218,7 @@ async def handle_start(event):
         # /list hace ya lo mismo que /manage: el explorador enseña lo mismo, con
         # el tamaño de cada cosa, y además deja entrar en las carpetas y actuar.
         # Se conserva el comando para quien lo tenga por costumbre
-        # El explorador: las carpetas del servidor, o la única que haya
-        msg, buttons, listing, folder_id = await files_handlers.build_explorer()
-        sent = await safe_send_message(event.chat_id, msg, buttons=buttons, parse_mode=PARSE_MODE,
-                                       wait_for_result=True, reply_to=topic)
-        # Para que «Volver» y «Subir» sepan dónde se está en ese mensaje
-        if sent is not None and listing:
-            manage_handlers.nav_visit(event, listing, folder_id=folder_id, message_id=sent.id)
+        await files_handlers.send_explorer(event, topic)
 
 @bot.on(events.CallbackQuery(data=lambda data: data.startswith(b"cancel:")))
 async def cancel_download(event):
@@ -4201,15 +4129,7 @@ async def handle_success(event, file_path, show_action_buttons=True, icon=None, 
         else:
             # Archivo .torrent ya procesado por el gestor
             debug("[SEND_FILE] Torrent file already processed by torrent manager (expected behavior)")
-            file_info = {
-                'type': 'torrent',
-                'size_formatted': 'Unknown',
-                'duration_formatted': None,
-                'resolution': None,
-                'codec_video': None,
-                'codec_audio': None,
-                'bitrate': None
-            }
+            file_info = {"type": "torrent"}
 
         # Si se proporcionó un icono y tipo desde descarga directa, usarlos
         if icon and content_type:
@@ -4227,40 +4147,24 @@ async def handle_success(event, file_path, show_action_buttons=True, icon=None, 
             icon = icon_map.get(file_info["type"], DEF_ICO)
             file_type = file_info["type"]
 
-        # Mensaje unificado: Descarga completada + información detallada
-        info_lines = [
-            get_text("downloaded", icon, filename),
-            ""
-        ]
-
-        # Dónde ha quedado: lo primero que se quiere saber de una descarga. Un
+        # Dónde ha quedado es lo primero que se quiere saber de una descarga. Un
         # .torrent que ya se ha llevado el gestor no está ahí, y no se dice
-        if file_exists:
-            info_lines.append(get_text("file_info_folder", md_code(os.path.dirname(file_path))))
-
-        # Solo agregar tamaño si está disponible
-        if file_info['size_formatted'] and file_info['size_formatted'] != 'Unknown':
-            info_lines.append(get_text("file_info_size", file_info['size_formatted']))
-
-        # Agregar información específica según el tipo
+        details = [
+            ("file_info_folder", rich_text.copyable(os.path.dirname(file_path)) if file_exists else None),
+            ("file_info_size", file_info.get("size_formatted")),
+            ("file_info_duration", file_info.get("duration_formatted")),
+        ]
         if file_info["type"] == "video":
-            if file_info["duration_formatted"]:
-                info_lines.append(get_text("file_info_duration", file_info['duration_formatted']))
-            if file_info["resolution"]:
-                info_lines.append(get_text("file_info_resolution", file_info['resolution']))
-            if file_info["codec_video"]:
-                codec_info = file_info["codec_video"]
-                if file_info["codec_audio"]:
-                    codec_info += f" + {file_info['codec_audio']}"
-                info_lines.append(get_text("file_info_codec", codec_info))
+            codecs = " + ".join(filter(None, (file_info.get("codec_video"), file_info.get("codec_audio"))))
+            details += [("file_info_resolution", file_info.get("resolution")),
+                        ("file_info_codec", codecs if file_info.get("codec_video") else None)]
         elif file_info["type"] == "audio":
-            if file_info["duration_formatted"]:
-                info_lines.append(get_text("file_info_duration", file_info['duration_formatted']))
-            if file_info["codec_audio"]:
-                info_lines.append(get_text("file_info_codec_audio", file_info['codec_audio']))
-            if file_info["bitrate"]:
-                info_lines.append(get_text("file_info_bitrate", file_info['bitrate']))
-
+            details += [("file_info_codec_audio", file_info.get("codec_audio")),
+                        ("file_info_bitrate", file_info.get("bitrate"))]
+        info_lines = [
+            get_text("downloaded", icon, rich_text.literal(filename)),
+            rich_text.table([(get_text(key), value) for key, value in details if value]),
+        ]
         # Lo que se ha hecho solo: el nombre que traía, la carpeta de su serie
         if arrangement.notes:
             info_lines += [""] + arrangement.notes
@@ -4305,11 +4209,12 @@ async def handle_success(event, file_path, show_action_buttons=True, icon=None, 
                 buttons = [
                     [
                         Button.inline(get_text("button_send"), data=f"send:{send_id}"),
-                        Button.inline(get_text("button_send_and_delete"), data=f"senddelete:{send_id}"),
+                        Button.inline(get_text("button_send_and_delete"), data=f"senddelete:{send_id}", style=DELETE),
                     ],
                     [Button.inline(get_text("button_only_in_server"), data=f"nosend:{send_id}")]
                 ]
-                await safe_reply_in_topic(event, get_text("upload_asking"), buttons=buttons, parse_mode=PARSE_MODE)
+                await safe_reply_in_topic(event, get_text("upload_asking", rich_text.literal(filename)),
+                                          buttons=buttons, parse_mode=PARSE_MODE)
 
         # Y lo que se pregunta: moverlo con su serie, sustituir la versión
         # anterior, elegir carpeta. No si se acaba de enviar y borrar
@@ -4573,16 +4478,16 @@ async def start_pot_provider():
     warning(f"[POT] PO Token provider did not respond in {POT_PROVIDER_STARTUP_TIMEOUT}s")
     return proc
 
-# Registrar los handlers de /list y /manage e inyectarles el pipeline de envio
+# Registrar los handlers de /manage e inyectarles el pipeline de envío
 manage_handlers.init(
     bot,
     convert_video_to_telegram_compatible=convert_video_to_telegram_compatible,
     create_upload_progress_callback=create_upload_progress_callback,
-    get_extraction_message_and_buttons=get_extraction_message_and_buttons,
     _send_file_fast=_send_file_fast,
 )
 # Antes que los que los usan: registran en ellos sus selectores y sus textos
 input_handlers.init(bot)
+page_handlers.init(bot)
 picker_handlers.init(bot)
 files_handlers.init(bot)
 arrivals.init(bot)

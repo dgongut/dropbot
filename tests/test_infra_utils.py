@@ -81,35 +81,12 @@ class TestCarpetas:
 
 class TestFicheros:
     @pytest.mark.parametrize("size, text", [
-        (0, "0.00 B"), (1023, "1023.00 B"), (1024, "1.00 KB"), (1536, "1.50 KB"),
+        (0, "0 B"), (1023, "1023 B"), (1024, "1.00 KB"), (1536, "1.50 KB"),
         (1024 ** 2, "1.00 MB"), (5 * 1024 ** 3, "5.00 GB"), (1024 ** 4, "1.00 TB"),
         (3 * 1024 ** 5, "3.00 PB"),
     ])
     def test_format_file_size(self, size, text):
         assert file_helpers.format_file_size(size) == text
-
-    def test_tamano_de_una_carpeta_recursivo(self, tmp_path):
-        (tmp_path / "a").mkdir()
-        (tmp_path / "a" / "x.bin").write_bytes(b"1" * 100)
-        (tmp_path / "y.bin").write_bytes(b"1" * 50)
-        # Un enlace roto no suma ni rompe la cuenta
-        os.symlink(tmp_path / "no-existe", tmp_path / "roto")
-        assert file_helpers.get_directory_size(str(tmp_path)) == 150
-
-    def test_tamano_de_una_carpeta_que_no_existe(self, tmp_path):
-        assert file_helpers.get_directory_size(str(tmp_path / "nada")) == 0
-
-    def test_tamano_si_falla_a_mitad_devuelve_lo_contado(self, tmp_path, monkeypatch):
-        (tmp_path / "x.bin").write_bytes(b"1" * 10)
-        logged = []
-
-        def broken(path):
-            raise OSError("desaparecido")
-
-        monkeypatch.setattr(file_helpers.os.path, "getsize", broken)
-        monkeypatch.setattr(file_helpers, "warning", logged.append)
-        assert file_helpers.get_directory_size(str(tmp_path)) == 0
-        assert logged
 
     def test_nombre_unico(self, tmp_path):
         assert file_helpers.get_unique_filename(str(tmp_path), "a.mp4") == "a.mp4"
@@ -501,16 +478,16 @@ class TestNombresComoCodigoEnLasTraducciones:
     def test_un_nombre_normal_queda_igual_que_siempre(self, config_dir):
         from translations import get_text
 
-        assert get_text("downloaded", "🎶", "tema.mp3").endswith("`tema.mp3`")
+        assert get_text("arrival_replaced", "tema.mp3").endswith("`tema.mp3`")
 
     def test_una_comilla_invertida_no_mutila_el_nombre(self, config_dir):
         from basic import md_code
         from translations import get_text
 
         name = "canción `remix`.mp3"
-        assert md_code(name) in get_text("downloaded", "🎶", name)
+        assert md_code(name) in get_text("arrival_replaced", name)
 
     def test_un_hueco_sin_comillas_no_cambia(self, config_dir):
         from translations import get_text
 
-        assert get_text("version", "4.0.0").startswith("⚙️ **Versión:** 4.0.0")
+        assert get_text("version", "4.0.0").startswith("<h3>⚙️ DropBot 4.0.0</h3>")

@@ -30,6 +30,11 @@ def _callbacks(buttons):
     return [button_data(button) for row in buttons for button in row]
 
 
+def _on(buttons):
+    """Los que se ven en verde: lo elegido, o lo activado."""
+    return [button_data(button) for row in buttons for button in row if button.style.bg_success]
+
+
 def _press(screens, make_event, run_async, data):
     event = make_event(data=data, groups=(data[len(b"cfg:"):],))
     run_async(screens.handle_settings_callback(event))
@@ -41,7 +46,7 @@ class TestPantallas:
 
         callbacks = _callbacks(buttons)
         for screen in (b"cfg:lang", b"cfg:links", b"cfg:par", b"cfg:fast",
-                       b"cfg:video", b"cfg:ext", b"cfg:folders", b"cfg:tel", b"cfg:close"):
+                       b"cfg:video", b"cfg:ext", b"cfg:folders", b"cfg:tel", b"close"):
             assert screen in callbacks
 
     def test_enlaces_abre_sus_ajustes(self, screens):
@@ -68,9 +73,7 @@ class TestPantallas:
 
         _, buttons = screens.build_picker("send")
 
-        marked = [button.text for row in buttons for button in row if button.text.startswith("✅")]
-        assert len(marked) == 1
-        assert button_data(next(b for row in buttons for b in row if b.text.startswith("✅"))) == b"cfg:set:send:STORE"
+        assert _on(buttons) == [b"cfg:set:send:STORE"]
 
     def test_sin_volumen_lo_avisa(self, screens):
         text, _ = screens.build_main()
@@ -102,8 +105,7 @@ class TestGuardar:
 
         edits = [kwargs["buttons"] for kind, _, kwargs in sent_messages if kind == "edit"]
         assert len(edits) == 1
-        marked = [button_data(b) for row in edits[0] for b in row if b.text.startswith("✅")]
-        assert marked == [b"cfg:set:send:STORE"]
+        assert _on(edits[0]) == [b"cfg:set:send:STORE"]
 
     def test_pulsar_el_valor_ya_marcado_no_edita_nada(
         self, screens, sent_messages, make_event, run_async
@@ -121,10 +123,9 @@ class TestGuardar:
 
         assert settings.prefer_compatible() is False
         edits = [kwargs["buttons"] for kind, _, kwargs in sent_messages if kind == "edit"]
-        labels = [b.text for row in edits[0] for b in row]
         # Sigue en Calidad de los enlaces, con el interruptor ya apagado
-        assert any(label.startswith("❌") for label in labels)
         assert b"cfg:set:compat:1" in _callbacks(edits[0])
+        assert b"cfg:set:compat:1" not in _on(edits[0])
 
     def test_la_calidad_por_defecto_es_none(self, screens, make_event, run_async):
         settings.put("video.quality", 23)

@@ -310,12 +310,12 @@ class TestDescomprimir:
     def test_un_fichero_que_ya_no_existe(self, extractor):
         extractor.extract(extractor.root / "borrado.zip")
 
-        assert extractor.last() == get_text("error_file_not_found")
+        assert extractor.last() == get_text("error_item_not_found")
 
     def test_un_id_desconocido(self, extractor, make_event, run_async):
         run_async(extractor.module.handle_extract_file(make_event(groups=(b"nada",))))
 
-        assert extractor.last() == get_text("error_file_not_found")
+        assert extractor.last() == get_text("error_item_not_found")
 
     def test_algo_que_no_es_un_comprimido_se_rechaza(self, extractor):
         target = extractor.root / "video.mkv"
@@ -926,7 +926,7 @@ class TestBorrarOConservarDespues:
     def test_si_el_fichero_ya_no_esta(self, extractor):
         extractor.act("delcompressed", extractor.root / "ya_borrado.zip")
 
-        assert extractor.last() == get_text("error_file_not_found")
+        assert extractor.last() == get_text("error_item_not_found")
 
     def test_quien_no_es_admin_no_puede_borrar(self, extractor, sent_messages, make_event, run_async):
         archive = make_zip(extractor.root / "paquete.zip")

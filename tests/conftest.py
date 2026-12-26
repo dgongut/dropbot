@@ -8,15 +8,15 @@ Telegram. Para poder importarlo en un test hay que preparar tres cosas antes:
 2. Las rutas de `config` y de `store`, que por defecto apuntan a `/downloads`,
    `/config` y `/tmp` (pensadas para el contenedor) y que en un portátil no
    son escribibles.
-3. `TelegramClient`, que se conectaría de verdad en main() y que, al crearlo,
-   ya abre su sesión. Se sustituye por un doble.
+3. El cliente de Telegram, que se conectaría de verdad en main() y que, al
+   crearlo, ya abre su sesión. Se sustituye por un doble.
 
 Los puntos 1 y 2 se hacen al importar este fichero, no dentro de un fixture:
 pytest importa los conftest antes que los módulos de test, y basta con que un
 test haga `from basic import ...` en su cabecera para que `config` quede
 importado (con las rutas reales) antes de que ningún fixture pueda tocarlo.
 
-Solo se sustituye `TelegramClient`: el resto de telethon es el de verdad,
+Solo se sustituye el cliente (`RichTelegramClient`): el resto de telethon es el de verdad,
 así que los tests comprueban los atributos reales (`DocumentAttributeAudio`
 y compañía) en lugar de mocks.
 
@@ -154,15 +154,15 @@ def _recording_decorator(event, *args, **kwargs):
 @pytest.fixture(scope="session")
 def dropbot():
     """Importa `dropbot` una sola vez, con el cliente de Telegram simulado."""
-    import telethon
+    from utils import rich_client
 
     client = MagicMock(name="bot", on=_recording_decorator)
-    original = telethon.TelegramClient
-    telethon.TelegramClient = MagicMock(return_value=client)
+    original = rich_client.RichTelegramClient
+    rich_client.RichTelegramClient = MagicMock(return_value=client)
     try:
         import dropbot as module
     finally:
-        telethon.TelegramClient = original
+        rich_client.RichTelegramClient = original
 
     return module
 
@@ -184,37 +184,61 @@ def sent_messages():
     return []
 
 
+def _check_sendable(text, kwargs):
+    """Que Telegram admitiría ese mensaje, con los botones dentro y sin ellos."""
+    from telegram_html import problems_of
+    from utils import rich_client
+
+    if kwargs.get("parse_mode") != "markdown":
+        return
+    rich = rich_client.rich_html(text, kwargs.get("buttons"))
+    assert not rich or not problems_of(rich), f"{problems_of(rich)}\n{rich}"
+    assert rich or not kwargs.get("buttons"), "los botones no van dentro del mensaje"
+    assert 0 < rich_client._plain_length(rich_client.plain_html(text)) <= rich_client.MAX_PLAIN_LENGTH
+
+
+# Lo más largo que Telegram enseña en el aviso de un botón
+MAX_ALERT_LENGTH = 200
+
+
 def _patch_messaging(module, sent_messages, monkeypatch):
     """Sustituye en `module` los envíos a Telegram por capturas.
 
     Se aplica por módulo porque cada uno importa los `safe_*` por su cuenta, así
-    que parchear uno no afecta a los demás.
+    que parchear uno no afecta a los demás. De paso se comprueba que Telegram
+    admitiría cada mensaje (ver _check_sendable).
     """
-    async def reply(event, text=None, **kwargs):
-        sent_messages.append(("reply", str(text), kwargs))
+    from state import forget_questions
+
+    def capture(kind, text, kwargs):
+        _check_sendable(str(text), kwargs)
+        sent_messages.append((kind, str(text), kwargs))
         return MagicMock(id=len(sent_messages))
+
+    async def reply(event, text=None, **kwargs):
+        return capture("reply", text, kwargs)
 
     async def respond(event, text=None, **kwargs):
-        sent_messages.append(("respond", str(text), kwargs))
-        return MagicMock(id=len(sent_messages))
+        return capture("respond", text, kwargs)
 
     async def edit(message, text=None, **kwargs):
-        sent_messages.append(("edit", str(text), kwargs))
-        return MagicMock(id=len(sent_messages))
+        # Como safe_edit: repintado, un mensaje ya no espera respuesta
+        forget_questions(message)
+        return capture("edit", text, kwargs)
 
     async def delete(message, *args, **kwargs):
+        forget_questions(message)
         sent_messages.append(("delete", "", {}))
         return None
 
     async def send_message(chat_id, text=None, **kwargs):
-        sent_messages.append(("send_message", str(text), kwargs))
-        return MagicMock(id=len(sent_messages))
+        return capture("send_message", text, kwargs)
 
-    async def answer(event, *args, **kwargs):
-        return None
+    async def answer(event, text=None, **kwargs):
+        assert len(shown_text(text or "")) <= MAX_ALERT_LENGTH
 
     for name, double in (("safe_reply", reply), ("safe_respond", respond),
-                         ("safe_edit", edit), ("safe_delete", delete),
+                         ("safe_edit", edit), ("safe_delete", delete), ("remove_message", delete),
                          ("safe_send_message", send_message), ("safe_answer", answer)):
         if hasattr(module, name):
             monkeypatch.setattr(module, name, double)
@@ -233,6 +257,8 @@ def quiet_bot(dropbot, sent_messages, monkeypatch):
         )
 
     monkeypatch.setattr(dropbot.message_queue, "add_message", unstarted_queue)
+    # /manage y /find contestan desde el explorador
+    _patch_messaging(dropbot.files_handlers, sent_messages, monkeypatch)
     return _patch_messaging(dropbot, sent_messages, monkeypatch)
 
 
@@ -243,8 +269,10 @@ def quiet_manage(quiet_bot, sent_messages, monkeypatch):
     Importa el módulo a través de `quiet_bot` para que dropbot ya le haya
     inyectado el pipeline de envío con `init()`.
     """
+    import state
     from handlers import manage
 
+    state._pressed.clear()
     return _patch_messaging(manage, sent_messages, monkeypatch)
 
 
@@ -261,6 +289,7 @@ class FakeEvent:
         self.id = event_id
         self.chat_id = chat_id
         self.sender_id = ADMIN_ID
+        self.is_private = chat_id > 0
         self.data = data
         self.pattern_match = _FakeMatch(groups) if groups else None
 
@@ -427,6 +456,13 @@ class TextMessage:
         return None
 
 
+def shown_text(text):
+    """Lo que el usuario lee de un texto del bot, ya sin sus marcas."""
+    from utils import rich_text
+
+    return rich_text.to_text(text)
+
+
 def buttons_of(sent_messages, index=-1):
     """Los botones del último mensaje enviado o editado: [(texto, callback), ...]."""
     from button_data import button_data
@@ -450,11 +486,11 @@ def library(quiet_manage, sent_messages, monkeypatch, tmp_path, config_dir, volu
     envíos capturados en `sent_messages` y el estado limpio.
     """
     import state
-    from handlers import arrivals, files, home, inputs, picker
+    from handlers import arrivals, files, home, inputs, pages, picker, trail
     from handlers import settings as settings_screens
 
     manage = quiet_manage
-    for module in (files, picker, arrivals, settings_screens, home):
+    for module in (files, picker, pages, arrivals, settings_screens, home):
         _patch_messaging(module, sent_messages, monkeypatch)
 
     paths = {name: str(tmp_path / name) for name in ("base", "video", "media", "outside")}
@@ -469,13 +505,14 @@ def library(quiet_manage, sent_messages, monkeypatch, tmp_path, config_dir, volu
 
     stores = (state.pending_file_actions, state.pending_renames, state.pickers,
               state.pending_inputs, state.confirmations, state.find_queries, state.arrivals,
-              state._manage_ids, state.pending_files, state._claimed, state.manage_trails)
+              state._manage_ids, state.pending_files, state._claimed, state.manage_trails, state._pressed)
     for registry in stores:
         registry.clear()
     before = dict(config.DOWNLOAD_PATHS)
     folders.apply()
 
     yield SimpleNamespace(manage=manage, files=files, picker=picker, arrivals=arrivals, inputs=inputs, home=home,
+                          pages=pages, trail=trail,
                           settings=settings_screens, state=state, **paths)
 
     for registry in stores:

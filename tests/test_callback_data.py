@@ -5,6 +5,8 @@ Pasarse del límite no degrada nada: Telegram rechaza el mensaje entero
 tests recorren los botones que construye el bot y comprueban el límite.
 """
 
+import pytest
+
 from button_data import button_data
 
 CALLBACK_DATA_LIMIT = 64
@@ -19,28 +21,28 @@ def _walk(buttons):
                 yield data
 
 
-def test_manage_buttons_fit_with_a_long_path(dropbot):
+def test_the_buttons_after_an_extraction_fit(quiet_manage, sent_messages, make_event, run_async, tmp_path):
     """El flujo de /manage usa ids cortos; se comprueba que sigue así."""
-    _, buttons = dropbot.get_extraction_message_and_buttons(
-        True,
-        "Comprimido.rar",
-        "/downloads/una/ruta/francamente/larga/Comprimido",
-        file_id="abcd1234",
-    )
+    import zipfile
 
-    for data in _walk(buttons):
+    from state import register_manage_action
+
+    archive = tmp_path / ("Un.Nombre.De.Fichero.Deliberadamente.Larguisimo.2026." * 4 + "zip")
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("dentro.txt", "hola")
+    file_id = register_manage_action(str(archive))
+
+    run_async(quiet_manage.handle_extract_file(make_event(groups=(file_id.encode(),))))
+
+    payloads = list(_walk(sent_messages[-1][2]["buttons"]))
+    assert f"delcompressed:{file_id}".encode() in payloads
+    for data in payloads:
         assert len(data) <= CALLBACK_DATA_LIMIT, f"{data!r} ocupa {len(data)} bytes"
 
 
-def test_every_extraction_outcome_fits(dropbot):
+@pytest.mark.parametrize("outcome", [False, "missing_parts", "corrupted", "password", "no_space"])
+def test_every_failed_extraction_says_why(quiet_manage, outcome):
     """Todos los resultados posibles de extract_file()."""
-    for outcome in (True, False, "missing_parts", "corrupted", "password", "no_space"):
-        _, buttons = dropbot.get_extraction_message_and_buttons(
-            outcome, "Un.Nombre.De.Fichero.Deliberadamente.Larguisimo.2026.rar",
-            "/downloads/Un.Nombre.De.Fichero.Deliberadamente.Larguisimo.2026",
-            file_id="abcd1234",
-        )
-        for data in _walk(buttons):
-            assert len(data) <= CALLBACK_DATA_LIMIT, (
-                f"outcome={outcome!r}: {data!r} ocupa {len(data)} bytes"
-            )
+    text = quiet_manage.extraction_failed_text(outcome, "Comprimido.rar")
+
+    assert "Comprimido.rar" in text and "MISSING" not in text

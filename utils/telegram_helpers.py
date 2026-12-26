@@ -15,7 +15,9 @@ from telethon.tl import types
 
 from basic import is_admin
 from logger import debug, warning
+from state import forget_questions
 from translations import PARSE_MODE, get_text
+from utils import rich_text
 
 _message_queue = None
 _bot = None
@@ -52,7 +54,10 @@ def init(message_queue, bot):
 
 
 async def safe_edit(message, *args, wait_for_result=False, **kwargs):
-    """Edita un mensaje usando la cola para evitar rate limiting"""
+    """Edita un mensaje usando la cola para evitar rate limiting. Lo que se le
+    hubiera preguntado al usuario en él deja de esperarse: quien pregunta, lo
+    apunta después de editarlo."""
+    forget_questions(message)
     return await _message_queue.add_message(message.edit, *args, wait_for_result=wait_for_result, **kwargs)
 
 
@@ -66,17 +71,18 @@ async def safe_respond(event, *args, wait_for_result=False, **kwargs):
     return await _message_queue.add_message(event.respond, *args, wait_for_result=wait_for_result, **kwargs)
 
 
-async def safe_answer(event, *args, wait_for_result=False, **kwargs):
+async def safe_answer(event, message=None, wait_for_result=False, **kwargs):
     """Responde a un callback query con event.answer, al momento y sin pasar por la cola.
 
     La respuesta no cuenta para los límites de mensajes de un chat y caduca en
     unos segundos: en la cola, detrás de un FloodWait, el botón se quedaba con
     el reloj, el aviso no salía y Telegram acababa rechazándola. Si falla, no
     pasa nada; `wait_for_result` se acepta como en los demás safe_*, aunque
-    aquí siempre se espera.
+    aquí siempre se espera. El aviso no admite formato: los textos que también
+    salen en un mensaje enseñaban ahí sus comillas invertidas.
     """
     try:
-        return await event.answer(*args, **kwargs)
+        return await event.answer(message and rich_text.to_text(message), **kwargs)
     except Exception as e:
         debug(f"[CALLBACK] Could not answer the callback: {e}")
         return None
@@ -84,7 +90,21 @@ async def safe_answer(event, *args, wait_for_result=False, **kwargs):
 
 async def safe_delete(message, *args, wait_for_result=False, **kwargs):
     """Elimina un mensaje usando la cola para evitar rate limiting"""
+    forget_questions(message)
     return await _message_queue.add_message(message.delete, *args, wait_for_result=wait_for_result, **kwargs)
+
+
+async def remove_message(event):
+    """Quita el mensaje de un botón que lo cierra.
+
+    Telegram no deja borrar uno de más de 48 horas: entonces se queda en una
+    línea sin botones, en vez de que Cerrar no haga nada.
+    """
+    try:
+        await safe_delete(event, wait_for_result=True)
+    except Exception as e:
+        debug(f"[TELEGRAM] Could not delete the message, leaving it without buttons: {e}")
+        await safe_edit(event, get_text("closed"), parse_mode=PARSE_MODE)
 
 
 async def safe_send_message(chat_id, *args, wait_for_result=False, **kwargs):

@@ -180,7 +180,7 @@ Todo va a `/downloads` salvo que montes la carpeta de un tipo: entonces va ahí.
       - /ruta/para/descargar/audio:/audio
 ```
 
-En `/settings` → **📁 Carpetas** ves a dónde está yendo cada tipo y puedes cambiarlo: toca un tipo y elige su carpeta navegando con botones, creando una nueva o escribiendo la ruta. Vale cualquier carpeta que esté dentro de un volumen montado (una subcarpeta de `/downloads`, otro volumen como `/media/pelis`...); fuera de uno no, porque se perdería al actualizar el contenedor. Se aplica al momento, y ↩️ lo devuelve a la de por defecto. Si un día quitas del compose el volumen de una carpeta elegida, el bot lo avisa en el log y vuelve a usar la de por defecto.
+En `/settings` → **📁 Carpetas** ves a dónde está yendo cada tipo y puedes cambiarlo: toca un tipo y elige una de tus carpetas con un toque, búscala por sus subcarpetas, crea una nueva o escribe la ruta. Vale cualquier carpeta que esté dentro de un volumen montado (una subcarpeta de `/downloads`, otro volumen como `/media/pelis`...); fuera de uno no, porque se perdería al actualizar el contenedor. Se aplica al momento, y ↩️ lo devuelve a la de por defecto. Si un día quitas del compose el volumen de una carpeta elegida, el bot lo avisa en el log y vuelve a usar la de por defecto.
 
 En `/manage` cada carpeta se abre como en un explorador: una que está dentro de otra (por ejemplo `/downloads/Vídeos`) se ve como carpeta dentro de ella, no mezclada con el resto.
 
@@ -195,11 +195,12 @@ En `/manage` cada carpeta se abre como en un explorador: una que está dentro de
 
 `/manage` es un explorador de lo que hay en tus carpetas:
 
-- **Carpetas.** Tocar una carpeta la abre; ⬆️ Subir vuelve a la de encima y 🔧 Esta carpeta abre sus acciones. Los listados largos van por páginas.
-- **📦 Mover.** Un archivo o una carpeta entera a otra carpeta. El selector ofrece primero tus favoritas (⭐) y las carpetas de descarga (📂); dentro de cada una puedes bajar a sus subcarpetas, crear una nueva o escribir la ruta. Nunca pisa nada: si en el destino ya hay algo con ese nombre, no se mueve y te lo dice. Entre discos distintos copia a un oculto y solo al terminar borra el original.
-- **✏️ Renombrar.** A mano, o con un toque si el bot reconoce una película o un episodio (ver *Renombrado inteligente*). Los subtítulos de un vídeo se renombran con él.
-- **🪄 Renombrar todo.** En una carpeta: ella misma, sus subcarpetas de temporada y los episodios, con vista previa antes de confirmar.
-- **☑️ Seleccionar todo.** Sobre todo un listado (una carpeta o una búsqueda): moverlos, renombrarlos o eliminarlos de una vez. Se actúa sobre lo que se enseñó al confirmar, no sobre lo que llegue después.
+- **Carpetas.** Tocar una carpeta la abre y tocar un archivo abre su ficha; la primera fila, `..`, va a la carpeta de encima, ◀️ Volver al sitio del que venías y 🔧 Esta carpeta abre su ficha. Los listados largos van por páginas, y tocando el número se escribe a cuál ir.
+- **📦 Mover.** Un archivo o una carpeta entera a otra carpeta. Tus favoritas (⭐) y las carpetas de descarga (📂) se eligen con un toque; para otra, 🗂️ Buscar en las subcarpetas, donde también puedes crear una nueva, o 📝 Escribir ruta. Nunca pisa nada: si en el destino ya hay algo con ese nombre, no se mueve y te lo dice. Entre discos distintos copia a un oculto y solo al terminar borra el original.
+- **✏️ Renombrar.** Si el bot reconoce una película o un episodio, la ficha enseña el nombre que sugiere y 🪄 Usar sugerencia se lo pone (ver *Renombrado inteligente*); con ✍️ Escribir nombre le pones el que quieras. Los subtítulos de un vídeo se renombran con él.
+- **🪄 Renombrar todo.** Desde la ficha de una carpeta, ella y lo que lleva dentro; con la carpeta abierta, 🪄 Renombrar todo lo de aquí deja su nombre como está. Siempre con vista previa antes de confirmar.
+- **🧰 Acciones con todos.** Sobre todo un listado (una carpeta o una búsqueda): moverlos, renombrarlos o eliminarlos de una vez. Se actúa sobre lo que se enseñó al confirmar, no sobre lo que llegue después.
+- **🔒 Lo que usan los ajustes.** Las carpetas de descarga y las favoritas, y las que llevan alguna dentro, no se renombran, mueven ni eliminan desde aquí.
 - **`/find texto`.** Busca por nombre en todas tus carpetas, sin importar mayúsculas ni tildes y con las palabras en cualquier orden (`/find casa papel` encuentra `La.Casa.de.Papel`). Entre comillas, la frase exacta; lo que empieza por `/` se busca en la ruta (`/find /video 1080p`).
 
 El bot solo guarda y mueve dentro de volúmenes montados: una carpeta que no esté en uno se perdería al actualizar el contenedor, así que ni se ofrece ni se acepta escrita a mano. Para usar otra carpeta (por ejemplo `/media/series`), móntala en el docker-compose y añádela a favoritas en `/settings` → **📁 Carpetas**: saldrá en el selector y se podrá abrir desde `/manage`.
@@ -213,12 +214,12 @@ El bot solo guarda y mueve dentro de volúmenes montados: una carpeta que no est
 ![Renombrar una película con la sugerencia, y una serie entera](assets/rename-es.png)
 <!-- /dockerhub:skip -->
 
-Al pulsar ✏️ Renombrar, el bot sugiere un nombre limpio:
+La ficha de un archivo o de una carpeta sugiere un nombre limpio:
 
 - **Películas**: `The.Matrix.1999.1080p.BluRay.x264.mkv` → `The Matrix (1999) - 1080p.mkv`
 - **Series**: `Operaciones Especiales Lioness [HDTV 1080p][Cap.103]` → `1x03 - Operaciones Especiales Lioness - 1080p` (entiende `Cap.103`, `S01E03`, `T01E03`, `3x05`, `Temporada 1 Capitulo 3`, rangos y packs de temporada)
 
-En una carpeta, 🪄 Renombrar todo lo hace de una vez:
+En la de una carpeta, 🪄 Renombrar todo lo hace de una vez:
 
 ```
 Mad.Men.2007.COMPLETE.1080p.NF.WEB-DL/                  Mad Men (2007) - 1080p/
@@ -227,7 +228,7 @@ Mad.Men.2007.COMPLETE.1080p.NF.WEB-DL/                  Mad Men (2007) - 1080p/
 └── Extras/                                             └── Extras/
 ```
 
-Los archivos toman de su carpeta lo que no llevan encima (título, año y temporada, nunca el episodio), así que `01.mkv` dentro de `Show.Name.S02.1080p` pasa a ser `2x01 - Show Name - 1080p.mkv`. Las carpetas que no identifican nada (`Extras`, `Subs`) y las muestras (`sample.mkv`) se quedan como están.
+Los archivos toman de su carpeta lo que no llevan encima (título, año y temporada, nunca el episodio), así que `01.mkv` dentro de `Show.Name.S02.1080p` pasa a ser `2x01 - Show Name - 1080p.mkv`. Si la carpeta no dice de qué es (`Series`, `Pendientes`), vale el nombre del propio archivo. Las carpetas que no identifican nada (`Extras`, `Subs`) y las muestras (`sample.mkv`) se quedan como están.
 
 En `/settings` → **✏️ Renombrado**:
 
@@ -374,22 +375,36 @@ dropbot/
     ├── stats.py                   # qué se cuenta para las estadísticas
     ├── state.py
     ├── basic.py
+    ├── fileops.py                 # mover, renombrar, eliminar y buscar en el disco
+    ├── folders.py                 # en qué carpetas puede guardar el bot
     ├── logger.py
     ├── translations.py
     ├── message_queue.py
     ├── handlers
-    │   ├── manage.py
-    │   └── settings.py            # pantallas de /settings
+    │   ├── arrivals.py            # lo que se hace con una descarga recién llegada
+    │   ├── files.py               # el explorador, las acciones con todos y /find
+    │   ├── home.py                # el menú de /start
+    │   ├── inputs.py              # los textos que pide el bot
+    │   ├── manage.py              # la ficha de un elemento
+    │   ├── navigation.py
+    │   ├── pages.py               # los listados de varias páginas
+    │   ├── picker.py              # el selector de carpeta
+    │   ├── settings.py            # pantallas de /settings
+    │   └── trail.py               # a dónde lleva «Volver»
     ├── services
     │   ├── donors_service.py
     │   ├── extraction_service.py
     │   └── video_service.py
     ├── utils
+    │   ├── buttons.py             # los botones, sus colores y las filas de un listado
     │   ├── fast_telethon.py
     │   ├── file_helpers.py
     │   ├── limiter.py
     │   ├── mounts.py
-    │   └── telegram_helpers.py
+    │   ├── rich_client.py         # manda los mensajes con los botones dentro
+    │   ├── rich_text.py           # del Markdown de los textos al HTML de Telegram
+    │   ├── telegram_helpers.py
+    │   └── unfinished.py          # qué limpiar tras una parada a mitad
     ├── dev
     │   └── readme_images.sh       # vuelve a dibujar las imágenes de este README
     ├── tests                      # pytest; ver más abajo

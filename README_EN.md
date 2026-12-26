@@ -171,7 +171,7 @@ Everything goes to `/downloads` unless you mount a type's folder: then it goes t
       - /path/to/download/audio:/audio
 ```
 
-In `/settings` → **📁 Folders** you see where each type is going and you can change it: tap a type and choose its folder by browsing with buttons, creating a new one or typing the path. Any folder inside a mounted volume is accepted (a subfolder of `/downloads`, another volume such as `/media/movies`...); outside one it is not, because it would be lost when the container is updated. It applies at once, and ↩️ puts it back to the default. If you ever remove from the compose the volume of a chosen folder, the bot says so in the log and goes back to the default one.
+In `/settings` → **📁 Folders** you see where each type is going and you can change it: tap a type and choose one of your folders with one tap, look for it in their subfolders, create a new one or type the path. Any folder inside a mounted volume is accepted (a subfolder of `/downloads`, another volume such as `/media/movies`...); outside one it is not, because it would be lost when the container is updated. It applies at once, and ↩️ puts it back to the default. If you ever remove from the compose the volume of a chosen folder, the bot says so in the log and goes back to the default one.
 
 In `/manage` each folder opens like in a file browser: one that sits inside another (for example `/downloads/Videos`) shows up as a folder inside it, not mixed with the rest.
 
@@ -184,11 +184,12 @@ In `/manage` each folder opens like in a file browser: one that sits inside anot
 
 `/manage` is a browser for what is in your folders:
 
-- **Folders.** Tapping a folder opens it; ⬆️ Up goes back to the one above and 🔧 This folder opens its actions. Long lists are paginated.
-- **📦 Move.** A file or a whole folder to another folder. The picker offers your favourites (⭐) and the download folders (📂) first; inside each one you can go down into its subfolders, create a new one or type the path. It never overwrites: if the destination already holds something with that name, nothing is moved and it tells you. Across disks it copies to a hidden item and only deletes the original once the copy is complete.
-- **✏️ Rename.** By hand, or with one tap when the bot recognises a movie or an episode (see *Smart renaming*). The subtitles of a video are renamed with it.
-- **🪄 Rename everything.** On a folder: the folder itself, its season subfolders and the episodes, with a preview before confirming.
-- **☑️ Select all.** On a whole list (a folder or a search): move, rename or delete them at once. It acts on what was shown when confirming, not on anything that arrives later.
+- **Folders.** Tapping a folder opens it and tapping a file opens its card; the first row, `..`, goes to the folder above, ◀️ Back to where you came from and 🔧 This folder opens its card. Long lists are paginated, and tapping the number lets you type the page to go to.
+- **📦 Move.** A file or a whole folder to another folder. Your favourites (⭐) and the download folders (📂) are chosen with one tap; for any other, 🗂️ Browse the subfolders, where you can also create a new one, or 📝 Type a path. It never overwrites: if the destination already holds something with that name, nothing is moved and it tells you. Across disks it copies to a hidden item and only deletes the original once the copy is complete.
+- **✏️ Rename.** When the bot recognises a movie or an episode, the card shows the name it suggests and 🪄 Use suggestion applies it (see *Smart renaming*); with ✍️ Type a name you give it any other. The subtitles of a video are renamed with it.
+- **🪄 Rename everything.** From the card of a folder, the folder and what it holds; with the folder open, 🪄 Rename everything here leaves its own name alone. Always with a preview before confirming.
+- **🧰 Actions on all.** On a whole list (a folder or a search): move, rename or delete them at once. It acts on what was shown when confirming, not on anything that arrives later.
+- **🔒 What the settings use.** The download and favourite folders, and the ones holding any of them, cannot be renamed, moved or deleted from here.
 - **`/find text`.** Searches by name in all your folders, ignoring case and accents, with the words in any order (`/find money heist` finds `Money.Heist`). In quotes, the exact phrase; anything starting with `/` is looked for in the path (`/find /video 1080p`).
 
 The bot only saves and moves inside mounted volumes: a folder outside one would be lost when the container is updated, so it is neither offered nor accepted when typed. To use another folder (for example `/media/series`), mount it in the docker-compose and add it to the favourites in `/settings` → **📁 Folders**: it will show up in the picker and can be opened from `/manage`.
@@ -200,12 +201,12 @@ The bot only saves and moves inside mounted volumes: a folder outside one would 
 
 ![Renaming a film with the suggestion, and a whole series](assets/rename-en.png)
 
-When you tap ✏️ Rename, the bot suggests a clean name:
+The card of a file or a folder suggests a clean name:
 
 - **Movies**: `The.Matrix.1999.1080p.BluRay.x264.mkv` → `The Matrix (1999) - 1080p.mkv`
 - **Series**: `Special Ops Lioness [HDTV 1080p][Cap.103]` → `1x03 - Special Ops Lioness - 1080p` (it understands `Cap.103`, `S01E03`, `T01E03`, `3x05`, `Season 1 Episode 3`, ranges and season packs)
 
-On a folder, 🪄 Rename everything does it all at once:
+On the one of a folder, 🪄 Rename everything does it all at once:
 
 ```
 Mad.Men.2007.COMPLETE.1080p.NF.WEB-DL/                  Mad Men (2007) - 1080p/
@@ -214,7 +215,7 @@ Mad.Men.2007.COMPLETE.1080p.NF.WEB-DL/                  Mad Men (2007) - 1080p/
 └── Extras/                                             └── Extras/
 ```
 
-Files take from their folder whatever they lack (title, year and season, never the episode), so `01.mkv` inside `Show.Name.S02.1080p` becomes `2x01 - Show Name - 1080p.mkv`. Folders that identify nothing (`Extras`, `Subs`) and sample clips (`sample.mkv`) are left alone.
+Files take from their folder whatever they lack (title, year and season, never the episode), so `01.mkv` inside `Show.Name.S02.1080p` becomes `2x01 - Show Name - 1080p.mkv`. When the folder does not say what it holds (`Series`, `Pending`), the name of the file itself is what counts. Folders that identify nothing (`Extras`, `Subs`) and sample clips (`sample.mkv`) are left alone.
 
 In `/settings` → **✏️ Renaming**:
 
@@ -353,22 +354,36 @@ dropbot/
     ├── stats.py                   # what is counted for the statistics
     ├── state.py
     ├── basic.py
+    ├── fileops.py                 # move, rename, delete and search on disk
+    ├── folders.py                 # which folders the bot can save in
     ├── logger.py
     ├── translations.py
     ├── message_queue.py
     ├── handlers
-    │   ├── manage.py
-    │   └── settings.py            # the /settings screens
+    │   ├── arrivals.py            # what is done with a download that just arrived
+    │   ├── files.py               # the browser, the actions on all and /find
+    │   ├── home.py                # the /start menu
+    │   ├── inputs.py              # the texts the bot asks for
+    │   ├── manage.py              # the card of an item
+    │   ├── navigation.py
+    │   ├── pages.py               # lists with several pages
+    │   ├── picker.py              # the folder picker
+    │   ├── settings.py            # the /settings screens
+    │   └── trail.py               # where Back goes
     ├── services
     │   ├── donors_service.py
     │   ├── extraction_service.py
     │   └── video_service.py
     ├── utils
+    │   ├── buttons.py             # the buttons, their colours and the rows of a list
     │   ├── fast_telethon.py
     │   ├── file_helpers.py
     │   ├── limiter.py
     │   ├── mounts.py
-    │   └── telegram_helpers.py
+    │   ├── rich_client.py         # sends the messages with their buttons inside
+    │   ├── rich_text.py           # from the Markdown of the texts to Telegram's HTML
+    │   ├── telegram_helpers.py
+    │   └── unfinished.py          # what to clean after stopping halfway
     ├── dev
     │   └── readme_images.sh       # draws the images of this README again
     ├── tests                      # pytest; see below

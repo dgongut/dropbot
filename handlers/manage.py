@@ -1,13 +1,13 @@
-"""Handlers de /list y /manage: listar, ver acciones, renombrar, borrar, extraer.
+"""La ficha de un elemento de /manage y lo que se hace desde ella.
 
-Este grupo se separó de dropbot.py, que tenía los 24 handlers y todo lo demás
-en un solo fichero de 4.500 líneas.
+Renombrarlo escribiendo el nombre, eliminarlo, enviarlo a Telegram y
+descomprimirlo. El explorador, mover, renombrar con la sugerencia y las acciones
+sobre varios elementos están en files.py.
 
-Los cuerpos de las funciones están tal cual estaban: lo único que cambia es de
-dónde vienen sus dependencias. El estado compartido llega por `state`, los
-envíos por `utils.telegram_helpers`, y las cuatro funciones del pipeline de
-envío que siguen en dropbot.py se inyectan con `init()` para no crear un ciclo
-de imports (dropbot importa este módulo, no al revés).
+El estado compartido llega por `state`, los envíos por `utils.telegram_helpers`,
+y las tres funciones del pipeline de envío que siguen en dropbot.py se
+inyectan con `init()` para no crear un ciclo de imports (dropbot importa este
+módulo, no al revés).
 """
 
 import asyncio
@@ -17,22 +17,21 @@ import re
 import shutil
 import stat
 import time
+from collections import namedtuple
 
 import rarfile
 from telethon import Button, events
 from telethon.tl.types import DocumentAttributeFilename, MessageMediaWebPage
 
 from basic import (
-    MAX_FILENAME_BYTES, clean_rar_base_name, has_invisible_chars, is_admin, is_compressed_file,
+    MAX_FILENAME_BYTES, clean_rar_base_name, display_name, has_invisible_chars, is_admin, is_compressed_file,
     is_split_zip, md_code,
 )
 import fileops
 import folders
 import settings
 import stats
-from handlers import inputs
-from handlers.navigation import MANAGE_ROOT, exit_row as home_exit_row
-from handlers.picker import page_row, short_path
+from handlers import inputs, trail
 from config import EXTENSIONS_AUDIO, EXTENSIONS_VIDEO, MAX_TELEGRAM_FILE_SIZE
 from logger import debug, error, warning
 from services.extraction_service import extract_file
@@ -40,13 +39,14 @@ from services.video_service import (
     generate_video_thumbnail, get_video_metadata, original_if_converted_too_large,
 )
 from state import (
-    extractions_in_progress, manage_trails, pending_file_actions, pending_renames,
-    register_manage_action, repoint,
+    extractions_in_progress, offer_button, pending_file_actions, pending_renames, press_button, repoint,
 )
 from translations import PARSE_MODE, get_text
-from utils.file_helpers import EXTRACTING_SUFFIX, format_file_size, get_directory_size, get_file_icon, partial_name
+from utils import rich_text, unfinished
+from utils.buttons import CLOSE, DELETE, SUGGESTED, close, leave_row
+from utils.file_helpers import EXTRACTING_SUFFIX, format_file_size, item_icon, partial_name
 from utils.telegram_helpers import (
-    check_admin_and_warn, get_topic, outlive_handler, safe_answer, safe_delete, safe_edit,
+    check_admin_and_warn, get_topic, outlive_handler, remove_message, safe_answer, safe_delete, safe_edit,
     safe_send_message,
 )
 
@@ -54,7 +54,6 @@ from utils.telegram_helpers import (
 # que sigue viviendo allí porque lo comparte con las descargas de URL
 convert_video_to_telegram_compatible = None
 create_upload_progress_callback = None
-get_extraction_message_and_buttons = None
 _send_file_fast = None
 
 
@@ -64,7 +63,6 @@ def init(bot, **dependencies):
 
     missing = [name for name in ("convert_video_to_telegram_compatible",
                                  "create_upload_progress_callback",
-                                 "get_extraction_message_and_buttons",
                                  "_send_file_fast") if globals()[name] is None]
     if missing:
         raise RuntimeError(f"handlers.manage.init() sin dependencias: {missing}")
@@ -79,7 +77,7 @@ def _registrations():
         (events.CallbackQuery(pattern=b"(listcat|managecat):(.+)"), handle_retired_button),
         (events.CallbackQuery(pattern=b"fileact:(.+)"), handle_file_action),
         (events.CallbackQuery(pattern=b"download:(.+)"), handle_download_file),
-        (events.CallbackQuery(pattern=b"close"), handle_close),
+        (events.CallbackQuery(pattern=CLOSE.encode()), handle_close),
         (events.CallbackQuery(pattern=b"delete:(.+)"), handle_delete_file),
         (events.CallbackQuery(pattern=b"confirmdelete:(.+)"), handle_confirm_delete),
         (events.CallbackQuery(pattern=b"rename:(.+)"), handle_rename_file),
@@ -89,17 +87,192 @@ def _registrations():
     ]
 
 
-def _display_name(name):
-    """El nombre de un fichero tal como se puede enseñar en Telegram.
+# ---------------------------------------------------------------------------
+# De qué elemento se habla
+# ---------------------------------------------------------------------------
 
-    Un nombre que no es UTF-8 en disco (un ZIP de Windows descomprimido en el
-    host, un FTP con otro juego de caracteres) llega de os.listdir con
-    sustitutos que no se pueden codificar, y el listado entero fallaba al
-    enviarse. Esos bytes se enseñan como "\\xe9"; para operar con el fichero
-    se sigue usando la ruta de verdad.
+def item_name(path):
+    """El nombre de un elemento, para hablar de él en un texto."""
+    return f"**{rich_text.literal(os.path.basename(path))}**"
+
+
+def item_label(path):
+    """Su nombre con el icono de lo que es."""
+    return f"{item_icon(os.path.basename(path), os.path.isdir(path))} {item_name(path)}"
+
+
+async def show_gone(event, path=None):
+    """El elemento de un botón ya no está: se dice, y se vuelve al listado."""
+    await safe_edit(event, get_text("error_item_not_found"), buttons=[leave_row(trail.back(event, path))],
+                    parse_mode=PARSE_MODE)
+
+
+async def existing(event, file_id):
+    """La ruta de un botón, o None (y se dice) si lo que señala ya no está."""
+    path = pending_file_actions.get(file_id)
+    if path and os.path.lexists(path):
+        return path
+    await show_gone(event, path)
+    return None
+
+
+async def actionable(event, file_id):
+    """La ruta de un botón que renombra, mueve o elimina, o None (y se dice) si
+    ya no está o es de las que no se tocan (ver folders.is_protected)."""
+    path = await existing(event, file_id)
+    if path is None or not folders.is_protected(path):
+        return path
+    await safe_edit(event, get_text("item_protected"), buttons=[leave_row(trail.back(event, path))],
+                    parse_mode=PARSE_MODE)
+    return None
+
+
+def item_info(path):
+    """Lo que un listado necesita saber de un elemento."""
+    is_directory = os.path.isdir(path)
+    return {
+        "name": os.path.basename(path),
+        "path": path,
+        "type": "folder" if is_directory else "file",
+        "size": fileops.tree_size(path) if is_directory else os.path.getsize(path),
+    }
+
+
+def scan_directory(directory):
+    """Lo visible que hay en una carpeta (ver item_info).
+
+    Es bloqueante, y no poco: el tamaño de cada carpeta sale de recorrerla
+    entera, y en una biblioteca grande o en un volumen de red son segundos en
+    los que el bot no atendía nada más. Llamarla con asyncio.to_thread.
     """
-    return os.fsencode(name).decode("utf-8", "backslashreplace")
+    infos = []
+    names = os.listdir(directory)
+    # Solo cuántos: con miles de ficheros, la lista entera era una línea de
+    # cientos de KB en cada listado y en cada vuelta a /manage
+    debug(f"[FILE_MANAGE] Directory {directory} contains {len(names)} items")
+    for name in names:
+        # Las miniaturas del bot se generan en TEMP_DIR, nunca aquí: saltarse
+        # también lo que llevara "_thumb.jpg" solo escondía ficheros del usuario
+        if name.startswith("."):
+            continue
+        try:
+            infos.append(item_info(os.path.join(directory, name)))
+        except OSError as e:
+            warning(f"[FILE_MANAGE] Error processing {name}: {e}")
+    return infos
 
+
+async def handle_retired_button(event):
+    """Los botones de /list y de las categorías de /manage, que ya no existen.
+
+    /manage es ahora un explorador de carpetas y /list abre lo mismo: los
+    mensajes de antes que sigan abiertos en un chat avisan de que han caducado,
+    en vez de quedarse con el reloj sin hacer nada.
+    """
+    if await check_admin_and_warn(event):
+        return
+    await safe_answer(event, get_text("picker_expired"), alert=True)
+
+
+# ---------------------------------------------------------------------------
+# La ficha
+# ---------------------------------------------------------------------------
+
+# Lo que se enseña de un elemento. `suggested` es el nombre que se le sugiere,
+# `subtitles` cuántos subtítulos se renombrarían con él, y `renames` si dentro
+# de una carpeta hay más cosas con sugerencia
+Card = namedtuple("Card", "is_directory size folders files suggested subtitles renames protected")
+
+
+def read_card(path):
+    """Los datos de la ficha de un elemento (ver Card). Bloqueante."""
+    protected = folders.is_protected(path)
+    if not os.path.isdir(path):
+        suggested = fileops.suggest_for(path)
+        subtitles = len(fileops.subtitle_renames(path, suggested)) if suggested else 0
+        return Card(False, os.path.getsize(path), 0, 0, suggested, subtitles, False, protected)
+    in_folders, files = fileops.count_items(path)
+    if protected:
+        return Card(True, fileops.tree_size(path), in_folders, files, None, 0, False, True)
+    return Card(True, fileops.tree_size(path), in_folders, files, fileops.suggest_for(path), 0,
+                fileops.anything_to_rename(path), False)
+
+
+async def handle_file_action(event):
+    """Abre la ficha de un elemento de un listado."""
+    if await check_admin_and_warn(event):
+        return
+    await safe_answer(event)
+    await show_file_actions(event, event.pattern_match.group(1).decode())
+
+
+async def show_file_actions(event, file_id):
+    """Pinta en el mensaje del botón la ficha de un elemento de /manage."""
+    path = await existing(event, file_id)
+    if path is None:
+        return
+    try:
+        card = await asyncio.to_thread(read_card, path)
+    except OSError as e:
+        # Un enlace roto, o borrado justo ahora
+        warning(f"[FILE_MANAGE] Cannot read {path}: {e}")
+        await show_gone(event, path)
+        return
+    offer_button(event, f"rs:{file_id}")
+    buttons = _card_buttons(file_id, path, card) + [leave_row(trail.back(event, path))]
+    await safe_edit(event, _card_text(path, card), buttons=buttons, parse_mode=PARSE_MODE)
+
+
+def _card_text(path, card):
+    name = os.path.basename(path)
+    rows = [(get_text("item_size"), format_file_size(card.size))]
+    if card.is_directory:
+        rows.append((get_text("item_contents"), get_text("item_contents_figures", card.folders, card.files)))
+    rows.append((get_text("item_folder"), rich_text.copyable(os.path.dirname(path))))
+    lines = [f"<h3>{item_icon(name, card.is_directory)} {rich_text.literal(name)}</h3>", rich_text.table(rows)]
+    if card.suggested:
+        lines += ["", get_text("rename_suggestion", card.suggested)]
+        if card.subtitles:
+            lines.append(get_text("rename_subtitles_too", card.subtitles))
+    if card.protected:
+        lines += ["", get_text("item_protected")]
+    return "\n".join(lines)
+
+
+def _card_buttons(file_id, path, card):
+    def button(key, data, style=None):
+        return Button.inline(get_text(key), data=f"{data}:{file_id}", style=style)
+
+    rows = []
+    if not card.protected:
+        if card.renames:
+            rows.append([button("manage_button_rename_all", "fm:ra", SUGGESTED)])
+        elif card.suggested:
+            rows.append([button("button_use_suggestion", "fm:rs", SUGGESTED)])
+        rows.append([button("manage_button_rename", "rename"), button("manage_button_move", "fm:mv")])
+    if not card.is_directory:
+        # Solo si cabe en Telegram, menos de 2000 MiB
+        if card.size < MAX_TELEGRAM_FILE_SIZE:
+            rows.append([button("manage_button_download", "download")])
+        if is_compressed_file(path):
+            rows.append([button("manage_button_extract", "extract")])
+    if not card.protected:
+        rows.append([button("manage_button_delete", "delete", DELETE)])
+    return rows
+
+
+async def handle_close(event):
+    """Cierra el mensaje del botón."""
+    if await check_admin_and_warn(event):
+        return
+    await safe_answer(event)
+    trail.forget(event)
+    await remove_message(event)
+
+
+# ---------------------------------------------------------------------------
+# Renombrar escribiendo el nombre
+# ---------------------------------------------------------------------------
 
 # Lo que se espera el nombre nuevo después de pulsar Renombrar: pasado ese
 # tiempo, un texto suelto ya no se toma por la respuesta a uno olvidado. Una
@@ -135,7 +308,7 @@ def is_rename_answer(event):
     # Ni comandos, ni ficheros (llegan sin texto o con su pie), ni enlaces:
     # los atienden sus handlers, y tomarlos por un nombre gastaba la petición
     # y borraba el mensaje del usuario
-    if not text.strip() or text.startswith('/') or '://' in text:
+    if not text.strip() or '://' in text or (text.startswith('/') and not inputs.is_cancel(text)):
         return False
     # Un texto con vista previa de enlace también trae media ("Serie.tv" es un
     # dominio), pero es texto: descartarlo dejaba el renombrado sin respuesta
@@ -145,418 +318,197 @@ def is_rename_answer(event):
     return True
 
 
-def _forget_renames(user_id, file_id):
-    """Deja de esperar el nombre nuevo de `file_id` (al cancelar o volver)."""
-    user_renames = pending_renames.get(user_id)
-    if not user_renames:
-        return
-    user_renames[:] = [data for data in user_renames if data["file_id"] != file_id]
-    if not user_renames:
-        pending_renames.pop(user_id, None)
-
-
-def _forget_renames_of_message(user_id, chat_id, message_id):
-    """Deja de esperar el nombre que pedía ese mensaje (se ha cerrado).
-
-    Solo el de ese mensaje: antes, cerrar cualquier otro (un aviso, un /find)
-    olvidaba todos los renombrados del usuario, y la ficha que seguía pidiendo
-    el nombre ya no atendía la respuesta.
-    """
-    user_renames = pending_renames.get(user_id)
-    if not user_renames or message_id is None:
-        return
-    user_renames[:] = [data for data in user_renames
-                       if not (data["chat_id"] == chat_id and data["message_id"] == message_id)]
-    if not user_renames:
-        pending_renames.pop(user_id, None)
-
-
-def _exit_row(back=MANAGE_ROOT):
-    """Volver y Cerrar: lo mínimo que lleva cualquier pantalla de /manage,
-    también las de error, para que ninguna deje el mensaje sin salida."""
-    return [[
-        Button.inline(get_text("button_back_to_manage"), data=back),
-        Button.inline(get_text("button_close"), data="close"),
-    ]]
-
-
-def _item_key(key, is_directory):
-    """La variante de una clave para carpeta o para archivo.
-
-    Son claves separadas y no un "$1" con el tipo: en español cambia el género
-    ("esta carpeta", "este archivo") y en inglés no debe colarse "archivo".
-    """
-    return f"{key}_folder" if is_directory else f"{key}_file"
-
-
-# Comprimidos con doble extensión: "copia.tar.gz" se extrae en "copia/"
-DOUBLE_EXTENSIONS = ('.tar.gz', '.tar.bz2', '.tar.xz')
-
-
-def extraction_folder_name(file_path):
-    """Nombre de la carpeta en la que se extrae un comprimido."""
-    filename = os.path.basename(file_path)
-    # Las partes de un RAR (.partN.rar, .rNN) van a la carpeta del juego
-    if rarfile.is_rarfile(file_path):
-        return clean_rar_base_name(filename)
-    lower = filename.lower()
-    for extension in DOUBLE_EXTENSIONS:
-        if lower.endswith(extension):
-            return filename[:-len(extension)]
-    return os.path.splitext(filename)[0]
-
-
-def _without_nested(directories):
-    """Esas carpetas, sin las que están dentro de otra de la lista.
-
-    Con la de vídeos en /downloads/Vídeos, listar las dos mezclaba la carpeta
-    «Vídeos» con lo que lleva dentro, todo al mismo nivel: lo de dentro ya
-    está en su carpeta.
-    """
-    directories = list(dict.fromkeys(directories))
-    return [path for path in directories
-            if not any(path != other and path.startswith(other.rstrip("/") + "/") for other in directories)]
-
-
-def top_folders():
-    """Por dónde se entra al explorador de /manage: las carpetas de descarga y
-    las favoritas, sin las que ya están dentro de otra (a esas se llega
-    entrando)."""
-    return _without_nested([path for path in folders.roots() + folders.favorites() if os.path.isdir(path)])
-
-
-def build_manage_menu():
-    """La primera pantalla de /manage cuando hay más de una carpeta por la que entrar."""
-    favorites = folders.favorites()
-    buttons = [[Button.inline(f"{'⭐' if path in favorites else '📂'} {short_path(path)}",
-                              data=f"fm:o:{register_manage_action(path)}")]
-               for path in top_folders()]
-    buttons.append(home_exit_row())
-    return get_text("manage_select_folder"), buttons
-
-
-def _scan_directories(directories, log_tag):
-    """Lo que hay en las carpetas de un listado de /list o /manage.
-
-    Devuelve (elementos, tamaño total, carpetas leídas, entradas vistas). Es
-    bloqueante, y no poco: el tamaño de cada carpeta sale de recorrerla entera,
-    y en una biblioteca grande o en un volumen de red son segundos en los que
-    el bot no atendía nada más. Llamarla con asyncio.to_thread.
-    """
-    files_info = []
-    total_size = 0
-    seen_files = set()
-
-    unreadable = None
-    readable_dirs = 0
-    total_items = 0
-    for directory in directories:
-        if not os.path.exists(directory):
-            debug(f"[{log_tag}] Directory does not exist: {directory}")
-            continue
-
-        try:
-            dir_files = os.listdir(directory)
-        except OSError as e:
-            # Una carpeta sin permisos no tira el listado de las demás
-            warning(f"[{log_tag}] Cannot read {directory}: {e}")
-            unreadable = e
-            continue
-        readable_dirs += 1
-        total_items += len(dir_files)
-        # Solo cuántos: con miles de ficheros, la lista entera era una línea
-        # de cientos de KB en cada listado y en cada vuelta a /manage
-        debug(f"[{log_tag}] Directory {directory} contains {len(dir_files)} items")
-
-        for filename in dir_files:
-            file_path = os.path.join(directory, filename)
-
-            # Ignorar los ocultos. Las miniaturas del bot se generan en
-            # TEMP_DIR, nunca aquí: saltarse también lo que llevara
-            # "_thumb.jpg" solo escondía ficheros del usuario
-            if filename.startswith('.'):
-                continue
-
-            # Evitar duplicados
-            if file_path in seen_files:
-                continue
-            seen_files.add(file_path)
-
-            try:
-                is_directory = os.path.isdir(file_path)
-
-                if is_directory:
-                    # Es una carpeta
-                    file_size = get_directory_size(file_path)
-                    icon = "📁"
-                    item_type = "folder"
-                else:
-                    # Es un archivo
-                    file_size = os.path.getsize(file_path)
-                    file_ext = os.path.splitext(filename)[1].lower()
-                    icon = get_file_icon(file_ext)
-                    item_type = "file"
-
-                files_info.append({
-                    "name": filename,
-                    "size": file_size,
-                    "size_formatted": format_file_size(file_size),
-                    "icon": icon,
-                    "path": file_path,
-                    "type": item_type
-                })
-                total_size += file_size
-            except Exception as e:
-                warning(f"[{log_tag}] Error processing {filename}: {e}")
-
-    # Si no se ha podido leer ninguna, se avisa del error en vez de
-    # decir que no hay archivos
-    if unreadable is not None and not readable_dirs:
-        raise unreadable
-
-    return files_info, total_size, readable_dirs, total_items
-
-
-# Elementos por página en los listados de /manage
-MANAGE_PAGE_SIZE = 20
-# Lo que se enseña de la carpeta de un elemento cuando otro se llama igual
-SAME_NAME_FOLDER_LENGTH = 18
-
-
-def item_info(path):
-    """Lo que un listado necesita saber de un elemento (ver _scan_directories)."""
-    name = os.path.basename(path)
-    if os.path.isdir(path):
-        size, icon, item_type = get_directory_size(path), "📁", "folder"
-    else:
-        size, icon, item_type = os.path.getsize(path), get_file_icon(os.path.splitext(name)[1].lower()), "file"
-    return {"name": name, "size": size, "size_formatted": format_file_size(size),
-            "icon": icon, "path": path, "type": item_type}
-
-
-def back_data(path):
-    """A dónde vuelve el «Volver» de un elemento: a la carpeta que lo contiene,
-    o al explorador si esa ya no es una carpeta que el bot conozca."""
-    parent = os.path.dirname(path)
-    if folders.root_of(parent) is None:
-        return MANAGE_ROOT
-    return f"fm:o:{register_manage_action(parent)}"
-
-
-# Mensajes de los que se recuerda el rastro: de sobra para lo que hay abierto
-TRAILS_MAX = 200
-
-
-def _trail_key(event, message_id=None):
-    message_id = getattr(event, "message_id", None) if message_id is None else message_id
-    return None if message_id is None else (event.chat_id, message_id)
-
-
-def nav_visit(event, data, folder_id=None, message_id=None):
-    """Apunta que el mensaje de `event` enseña ahora el listado `data`.
-
-    Un listado de categoría o de /find es un punto de partida: el rastro
-    empieza en él. Una carpeta (`folder_id`) se añade detrás de aquello desde
-    lo que se abrió; volver a una que ya está en el rastro lo recorta hasta
-    ella, y subir a una que no está (tras un reinicio no hay rastro) lo empieza
-    de nuevo, para que «Subir» no lleve de vuelta abajo.
-    """
-    key = _trail_key(event, message_id)
-    if key is None:
-        return
-    trail = manage_trails.pop(key, [])
-    if folder_id is None:
-        trail = [data]
-    else:
-        base = f"fm:o:{folder_id}"
-        seen = [i for i, entry in enumerate(trail) if entry == base or entry.startswith(base + ":")]
-        if seen:
-            trail = trail[:seen[0]] + [data]
-        elif trail and trail[-1].startswith("fm:o:") and not _inside(folder_id, trail[-1].split(":")[2]):
-            trail = [data]
-        else:
-            trail.append(data)
-    manage_trails[key] = trail
-    while len(manage_trails) > TRAILS_MAX:
-        manage_trails.pop(next(iter(manage_trails)))
-
-
-def _inside(folder_id, parent_id):
-    path, parent = pending_file_actions.get(folder_id), pending_file_actions.get(parent_id)
-    return bool(path and parent and path.startswith(parent.rstrip("/") + "/"))
-
-
-def nav_back(event, path=None, message_id=None):
-    """A dónde vuelve el «Volver» de lo que se enseña en ese mensaje: al
-    listado del que se venía, con su página; sin rastro, a la carpeta de `path`."""
-    trail = manage_trails.get(_trail_key(event, message_id))
-    if trail:
-        return trail[-1]
-    return back_data(path) if path else MANAGE_ROOT
-
-
-def nav_up(event, path):
-    """A dónde sube el «Subir» de la carpeta abierta: a aquello desde lo que
-    se entró (la carpeta de encima, la categoría, los resultados de /find)."""
-    trail = manage_trails.get(_trail_key(event))
-    return trail[-2] if trail and len(trail) > 1 else back_data(path)
-
-
-def nav_drop_folder(event, folder_id):
-    """La carpeta ya no existe: fuera del rastro, con lo que colgaba de ella."""
-    key = _trail_key(event)
-    trail = manage_trails.get(key)
-    if not trail:
-        return
-    base = f"fm:o:{folder_id}"
-    seen = [i for i, entry in enumerate(trail) if entry == base or entry.startswith(base + ":")]
-    if seen:
-        manage_trails[key] = trail[:seen[0]]
-
-
-def short_size(size):
-    """Un tamaño para la etiqueta de un botón: "1.2 GB", "25 MB". Con las dos
-    cifras decimales de siempre no dejaba sitio al nombre."""
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if size < 1024 or unit == "TB":
-            return f"{size:.0f} {unit}" if unit == "B" or size >= 10 else f"{size:.1f} {unit}"
-        size /= 1024
-
-
-def build_manage_listing(files_info, total_size, page, page_data, mass_ref, title):
-    """El texto y los botones de una página de un listado de /manage.
-
-    Un botón por elemento: un fichero abre sus acciones y una carpeta se abre.
-    `page_data(n)` es el callback de la página n, y `mass_ref` lo que identifica
-    el listado para las acciones sobre todo lo que tiene (ver handlers/files.py).
-    """
-    pages = max(1, -(-len(files_info) // MANAGE_PAGE_SIZE))
-    page = max(0, min(page, pages - 1))
-    start = page * MANAGE_PAGE_SIZE
-
-    # Los que se llaman igual (el mismo nombre en dos carpetas: pasa en «Todos»
-    # y en /find) llevan detrás su carpeta, o no había forma de distinguirlos
-    names = [item["name"] for item in files_info]
-    repeated = {name for name in names if names.count(name) > 1}
-
-    buttons = []
-    for i, file_info in enumerate(files_info[start:start + MANAGE_PAGE_SIZE], start + 1):
-        # Guardar archivo/carpeta en el diccionario para acciones posteriores
-        file_id = register_manage_action(file_info["path"])
-        name = _display_name(file_info["name"])
-        label = f"{i}. {file_info['icon']} {name[:22]}..." if len(name) > 25 else f"{i}. {file_info['icon']} {name}"
-        # Con lo que ocupa: era lo único que /list enseñaba y esto no
-        label += f" · {short_size(file_info['size'])}"
-        if file_info["name"] in repeated:
-            parent = _display_name(os.path.basename(os.path.dirname(file_info["path"])))
-            label += f" · 📁 {parent if len(parent) <= SAME_NAME_FOLDER_LENGTH else parent[:SAME_NAME_FOLDER_LENGTH - 1] + '…'}"
-        action = "fm:o" if file_info["type"] == "folder" else "fileact"
-        buttons.append([Button.inline(label, data=f"{action}:{file_id}")])
-    if pages > 1:
-        buttons.append(page_row(page, pages, page_data))
-    buttons.append([Button.inline(get_text("manage_button_mass"), data=f"fm:ma:{mass_ref}")])
-
-    file_count = sum(1 for item in files_info if item["type"] == "file")
-    folder_count = sum(1 for item in files_info if item["type"] == "folder")
-    msg = f"{title}\n\n"
-    if folder_count > 0:
-        msg += f"{get_text('total_files_folders_space', file_count, folder_count, format_file_size(total_size))}\n\n"
-    else:
-        msg += f"{get_text('total_files_space', file_count, format_file_size(total_size))}\n\n"
-    msg += get_text('manage_select_item')
-    return msg, buttons
-
-
-async def handle_retired_button(event):
-    """Los botones de /list y de las categorías de /manage, que ya no existen.
-
-    /manage es ahora un explorador de carpetas y /list abre lo mismo: los
-    mensajes de antes que sigan abiertos en un chat avisan de que han caducado,
-    en vez de quedarse con el reloj sin hacer nada.
-    """
+def _forget_request(user_id, file_id):
+    """Deja de esperar el nombre nuevo de `file_id`: ya ha llegado, o se vuelve
+    a pedir en otro mensaje."""
+    waiting = [data for data in pending_renames.pop(user_id, []) if data["file_id"] != file_id]
+    if waiting:
+        pending_renames[user_id] = waiting
+
+
+async def handle_rename_file(event):
+    """Pide el nombre nuevo de un elemento."""
     if await check_admin_and_warn(event):
         return
-    await safe_answer(event, get_text("picker_expired"), alert=True)
-
-
-async def handle_file_action(event):
-    """Muestra opciones de acción para un archivo específico"""
-    if await check_admin_and_warn(event):
-        return
-
     await safe_answer(event)
-    await show_file_actions(event, event.pattern_match.group(1).decode())
-
-
-async def show_file_actions(event, file_id):
-    """Pinta en el mensaje del botón las acciones de un elemento de /manage."""
-    # Aquí llegan el Cancelar y el Volver del renombrado: si no se olvida la
-    # petición, el siguiente texto que escriba el usuario renombra el fichero
-    _forget_renames(event.sender_id, file_id)
-
-    file_path = pending_file_actions.get(file_id)
-    if not file_path or not os.path.exists(file_path):
-        await safe_edit(event, get_text("error_item_not_found"), buttons=_exit_row(), parse_mode=PARSE_MODE)
+    stats.count("btn_manage_rename")
+    file_id = event.pattern_match.group(1).decode()
+    if await actionable(event, file_id) is None:
         return
+    # Un texto que se esperaba para otra cosa (una ruta, una plantilla) ya no
+    # se espera: la respuesta es para este renombrado
+    inputs.forget(event.sender_id)
+    await _ask_name(event, event.sender_id, file_id)
 
-    filename = _display_name(os.path.basename(file_path))
-    is_directory = os.path.isdir(file_path)
 
-    if is_directory:
-        # Es una carpeta (su tamaño, en otro hilo: hay que recorrerla entera)
-        file_size_bytes = await asyncio.to_thread(get_directory_size, file_path)
-        file_size = format_file_size(file_size_bytes)
-        icon = "📁"
-    else:
-        # Es un archivo
-        file_size_bytes = os.path.getsize(file_path)
-        file_size = format_file_size(file_size_bytes)
-        file_ext = os.path.splitext(filename)[1].lower()
-        icon = get_file_icon(file_ext)
+async def _ask_name(event, user_id, file_id, problem=None):
+    """Pide el nombre en el mensaje de `event`; con `problem`, por qué no valió el anterior."""
+    path = await existing(event, file_id)
+    if path is None:
+        return
+    asked = get_text("rename_ask_folder" if os.path.isdir(path) else "rename_ask_file", os.path.basename(path))
+    text = "\n\n".join(filter(None, (asked, problem, inputs.hint(event))))
+    await safe_edit(event, text, buttons=[[Button.inline(get_text("button_cancel"), data=f"fileact:{file_id}")]],
+                    parse_mode=PARSE_MODE)
+    # Después de pintarlo: al repintar un mensaje se olvida lo que esperaba.
+    # Una lista, para permitir varios renombrados a la vez (pulsar dos veces
+    # Renombrar en el mismo elemento no lo pide dos veces)
+    _forget_request(user_id, file_id)
+    pending_renames.setdefault(user_id, []).append({
+        "file_id": file_id,
+        # El botón, para repintar su mensaje con el resultado
+        "message": event,
+        # En un CallbackQuery, .id es el de la consulta: el del mensaje con
+        # el botón (al que contesta el usuario) es .message_id
+        "message_id": getattr(event, "message_id", None),
+        # La respuesta solo vale en este chat, y la que no lo cita solo
+        # durante RENAME_TIMEOUT
+        "chat_id": event.chat_id,
+        "created": time.monotonic(),
+    })
 
-    # Crear mensaje con información del elemento
-    msg = f"{get_text(_item_key('file_actions_title', is_directory))}\n\n"
-    msg += f"{icon} {get_text('file_actions_name', md_code(filename))}\n"
-    msg += f"{get_text('file_actions_size', file_size)}\n"
-    msg += f"{get_text('file_actions_path', md_code(os.path.dirname(file_path)))}\n\n"
-    msg += get_text('file_actions_what_to_do')
 
-    # Botones de acción
-    buttons = []
+def _name_problem(path, name):
+    """Por qué no vale un nombre escrito para `path`, o None si vale."""
+    # Con un punto al principio se renombraba bien, pero los listados se
+    # saltan los ocultos y el fichero desaparecía del bot. Un salto de línea
+    # (el nombre pegado en dos líneas) se quedaba dentro del nombre. Y con una
+    # marca bidi, "Factura<U+202E>fdp.exe" se veía como "Facturaexe.pdf": se
+    # rechazan los mismos invisibles que sanitize_filename quita de lo que llega
+    if not name or "/" in name or "\\" in name or name.startswith(".") or has_invisible_chars(name):
+        return get_text("rename_invalid_chars")
+    # El sistema de ficheros limita el nombre en bytes, y su error repetía las
+    # dos rutas: con un texto largo pegado por error, el aviso pasaba del
+    # límite de Telegram y no llegaba
+    if len(name.encode("utf-8")) > MAX_FILENAME_BYTES:
+        return get_text("rename_too_long")
+    if fileops.name_taken(os.path.join(os.path.dirname(path), name), path):
+        return get_text("rename_already_exists", name)
+    return None
 
-    # Una carpeta, lo primero, se abre
-    if is_directory:
-        buttons.append([Button.inline(get_text("manage_button_open"), data=f"fm:o:{file_id}")])
 
-    # Renombrar y Eliminar
-    buttons.append([
-        Button.inline(get_text("manage_button_rename"), data=f"rename:{file_id}"),
-        Button.inline(get_text("manage_button_delete"), data=f"delete:{file_id}"),
-    ])
+async def rename_to(path, new_name):
+    """Renombra un elemento y devuelve (lo que hay que decir, si se ha hecho)."""
+    is_directory = os.path.isdir(path)
+    try:
+        # Si es un vídeo, sus subtítulos van con él: con otro nombre, el
+        # reproductor ya no los emparejaba
+        new_path, subtitles = await asyncio.to_thread(fileops.rename_item, path, new_name)
+    except FileExistsError:
+        return get_text("rename_already_exists", new_name), False
+    except OSError as e:
+        error(f"[FILE_RENAME] Error renaming {path}: {e}")
+        # Sin las rutas que lleva el error del sistema: con un nombre largo el
+        # aviso pasaba del límite de Telegram
+        return get_text("rename_error", md_code(e.strerror or e)), False
+    # Los botones que apuntaban a la ruta vieja, a la nueva
+    repoint(path, new_path)
+    debug(f"[FILE_RENAME] Renamed: {path} -> {new_path}")
+    text = get_text("rename_done_folder" if is_directory else "rename_done_file", rich_text.literal(new_name))
+    if subtitles:
+        text += f"\n{get_text('rename_done_subtitles', subtitles)}"
+    return text, True
 
-    # Mover a otra carpeta y, en una carpeta, renombrar de una vez todo lo que lleva
-    row = [Button.inline(get_text("manage_button_move"), data=f"fm:mv:{file_id}")]
-    if is_directory:
-        row.append(Button.inline(get_text("manage_button_rename_all"), data=f"fm:ra:{file_id}"))
-    buttons.append(row)
 
-    # Segunda fila: Descargar (solo si cabe en Telegram, menos de 2000 MiB)
-    if not is_directory:
-        if file_size_bytes < MAX_TELEGRAM_FILE_SIZE:
-            buttons.append([Button.inline(get_text("manage_button_download"), data=f"download:{file_id}")])
+async def handle_rename_input(event):
+    """El nombre escrito: se renombra, y el resultado va en el mensaje que lo pedía."""
+    if not is_admin(event.sender_id):
+        return
+    waiting = _rename_requests(event)
+    if not waiting:
+        return
+    # El del mensaje al que se contesta. Si no cita ninguno, el último que se
+    # pidió, que es el que el usuario tiene delante: con el primero, un
+    # Renombrar olvidado en otro mensaje se llevaba el nombre y renombraba otro
+    # fichero
+    quoted = event.reply_to_msg_id
+    request = next((data for data in waiting if quoted and data["message_id"] == quoted), waiting[-1])
+    file_id, message = request["file_id"], request["message"]
+    _forget_request(event.sender_id, file_id)
+    name = event.raw_text.strip()
+    try:
+        await event.delete()
+    except Exception:
+        pass  # Si no se puede borrar, continuar de todos modos
 
-        # Botón de descomprimir si es un archivo comprimido
-        if is_compressed_file(file_path):
-            buttons.append([Button.inline(get_text("manage_button_extract"), data=f"extract:{file_id}")])
+    if inputs.is_cancel(name):
+        await show_file_actions(message, file_id)
+        return
+    path = await actionable(message, file_id)
+    if path is None:
+        return
+    problem = await asyncio.to_thread(_name_problem, path, name)
+    if problem:
+        # Se dice por qué en el mismo aviso y se sigue esperando otro, sin
+        # tener que volver a pulsar Renombrar
+        await _ask_name(message, event.sender_id, file_id, problem)
+        return
+    text, _ = await rename_to(path, name)
+    await safe_edit(message, text, buttons=[leave_row(f"fileact:{file_id}")], parse_mode=PARSE_MODE)
 
-    # Última fila: Volver y Cerrar
-    buttons.append([
-        Button.inline(get_text("button_back_to_manage"), data=nav_back(event, file_path)),
-        Button.inline(get_text("button_close"), data="close")
-    ])
 
-    await safe_edit(event, msg, buttons=buttons, parse_mode=PARSE_MODE)
+# ---------------------------------------------------------------------------
+# Eliminar
+# ---------------------------------------------------------------------------
 
+async def handle_delete_file(event):
+    """Pide confirmación para eliminar un elemento."""
+    if await check_admin_and_warn(event):
+        return
+    await safe_answer(event)
+    file_id = event.pattern_match.group(1).decode()
+    path = await actionable(event, file_id)
+    if path is None:
+        return
+    offer_button(event, f"delete:{file_id}")
+    is_directory = os.path.isdir(path)
+    # Lo que se va a perder: una carpeta, con todo lo que lleva
+    size = await asyncio.to_thread(fileops.tree_size, path)
+    lines = [get_text("delete_title_folder" if is_directory else "delete_title_file"), item_label(path),
+             get_text("listing_size", format_file_size(size)), "",
+             get_text("delete_warning_folder" if is_directory else "delete_warning_file")]
+    await safe_edit(event, "\n".join(lines), buttons=[
+        [Button.inline(get_text("button_yes_delete"), data=f"confirmdelete:{file_id}", style=DELETE)],
+        leave_row(f"fileact:{file_id}"),
+    ], parse_mode=PARSE_MODE)
+
+
+async def handle_confirm_delete(event):
+    """Elimina el elemento confirmado."""
+    if await check_admin_and_warn(event):
+        return
+    await safe_answer(event)
+    file_id = event.pattern_match.group(1).decode()
+    if not press_button(event, f"delete:{file_id}"):
+        debug(f"[FILE_DELETE] {file_id} already deleted, ignoring repeated click")
+        return
+    path = await actionable(event, file_id)
+    if path is None:
+        return
+    stats.count("btn_manage_delete")
+    # El id deja de valer antes de borrar, que va en otro hilo: los botones de
+    # otros mensajes ya no apuntan a algo a medio borrar
+    pending_file_actions.pop(file_id, None)
+    try:
+        await asyncio.to_thread(fileops.delete_item, path)
+    except OSError as e:
+        # No se ha borrado: el botón vuelve a valer para reintentarlo
+        pending_file_actions[file_id] = path
+        offer_button(event, f"delete:{file_id}")
+        error(f"[FILE_DELETE] Error deleting {path}: {e}")
+        # El error lleva la ruta: como código, para que un "__" del nombre no
+        # se tome por cursiva
+        await safe_edit(event, get_text("delete_error", md_code(e)), buttons=[leave_row(f"fileact:{file_id}")],
+                        parse_mode=PARSE_MODE)
+        return
+    debug(f"[FILE_DELETE] Deleted by user: {path}")
+    await safe_edit(event, get_text("deleted", item_name(path)), buttons=[leave_row(trail.back(event, path))],
+                    parse_mode=PARSE_MODE)
+
+
+# ---------------------------------------------------------------------------
+# Enviar a Telegram
+# ---------------------------------------------------------------------------
 
 # Ficheros que se están enviando desde /manage: {(chat, ruta real), ...}
 sending_files = set()
@@ -571,17 +523,16 @@ async def handle_download_file(event):
     stats.count("btn_manage_download")
     file_id = event.pattern_match.group(1).decode()
 
-    file_path = pending_file_actions.get(file_id)
-    if not file_path or not os.path.exists(file_path):
-        await safe_edit(event, get_text("error_file_not_found"), buttons=_exit_row(), parse_mode=PARSE_MODE)
+    file_path = await existing(event, file_id)
+    if file_path is None:
         return
 
-    filename = _display_name(os.path.basename(file_path))
+    filename = display_name(os.path.basename(file_path))
     file_size_bytes = os.path.getsize(file_path)
 
     # Verificar tamaño
     if file_size_bytes >= MAX_TELEGRAM_FILE_SIZE:
-        await safe_edit(event, get_text("error_file_too_large"), buttons=_exit_row(f"fileact:{file_id}"), parse_mode=PARSE_MODE)
+        await safe_edit(event, get_text("error_file_too_large"), buttons=[leave_row(f"fileact:{file_id}")], parse_mode=PARSE_MODE)
         return
 
     # El botón Descargar sigue ahí durante la conversión y la subida, y otro
@@ -767,13 +718,13 @@ async def _send_managed_file(event, file_path, filename):
         if sending_msg == event:
             # El progreso se pintó en la propia ficha (no se pudo mandar un
             # mensaje aparte): el resultado va ahí, con vuelta a su carpeta
-            await safe_edit(event, msg, buttons=_exit_row(nav_back(event, original_file_path)), parse_mode=PARSE_MODE)
+            await safe_edit(event, msg, buttons=[leave_row(trail.back(event, original_file_path))], parse_mode=PARSE_MODE)
         elif too_large or sent_unconverted:
             # Un aviso que hay que leer, y que solo se cierra: la ficha sigue
             # abierta encima con sus botones, y otro «Volver» aquí dejaba la
             # misma pantalla dos veces
             await safe_send_message(event.chat_id, msg, parse_mode=PARSE_MODE, reply_to=topic,
-                                    buttons=[[Button.inline(get_text("button_close"), data="close")]])
+                                    buttons=[[close()]])
         # Si ha ido bien no se dice nada más: el fichero que acaba de llegar
         # al chat ya es la confirmación, y la ficha sigue ahí para lo siguiente
 
@@ -808,360 +759,31 @@ async def _send_managed_file(event, file_path, filename):
         # nombre como "[Factura](web.com).mp4" no se tome por un enlace
         if sending_msg == event:
             await safe_edit(event, get_text("error_sending_file", md_code(e)),
-                            buttons=_exit_row(nav_back(event, original_file_path)), parse_mode=PARSE_MODE)
+                            buttons=[leave_row(trail.back(event, original_file_path))], parse_mode=PARSE_MODE)
         else:
             await safe_send_message(event.chat_id, get_text("error_sending_file", md_code(e)), parse_mode=PARSE_MODE, reply_to=topic,
-                                    buttons=[[Button.inline(get_text("button_close"), data="close")]])
+                                    buttons=[[close()]])
 
 
-async def handle_close(event):
-    """Cierra/elimina el mensaje actual y todos los mensajes relacionados de la lista"""
-    if await check_admin_and_warn(event):
-        return
+# ---------------------------------------------------------------------------
+# Descomprimir
+# ---------------------------------------------------------------------------
 
-    await safe_answer(event)
-
-    # Cerrar quita este mensaje y lo que va con él, nada más: antes, cerrar un
-    # aviso cualquiera dejaba sin efecto el Renombrar de otra ficha, que
-    # seguía pidiendo el nombre
-    user_id = event.sender_id
-    own_message = getattr(event, "message_id", None)
-
-    # Lo que este mensaje estuviera esperando (un nombre, una ruta)
-    _forget_renames_of_message(user_id, event.chat_id, own_message)
-    inputs.forget_message(user_id, event.chat_id, own_message)
-
-    manage_trails.pop(_trail_key(event), None)
-
-    # Y el propio mensaje
-    await safe_delete(event)
+# Comprimidos con doble extensión: "copia.tar.gz" se extrae en "copia/"
+DOUBLE_EXTENSIONS = ('.tar.gz', '.tar.bz2', '.tar.xz')
 
 
-async def handle_delete_file(event):
-    """Confirma y elimina un archivo o carpeta"""
-    if await check_admin_and_warn(event):
-        return
-
-    await safe_answer(event)
-    file_id = event.pattern_match.group(1).decode()
-
-    file_path = pending_file_actions.get(file_id)
-    if not file_path or not os.path.exists(file_path):
-        await safe_edit(event, get_text("error_item_not_found_short"), buttons=_exit_row(), parse_mode=PARSE_MODE)
-        return
-
-    filename = _display_name(os.path.basename(file_path))
-    is_directory = os.path.isdir(file_path)
-
-    # Lo que se va a perder: como al eliminar todo un listado, se dice cuánto
-    # ocupa (una carpeta, con todo lo que lleva: en otro hilo, hay que recorrerla)
-    if is_directory:
-        icon = "📁"
-        size = await asyncio.to_thread(get_directory_size, file_path)
-    else:
-        file_ext = os.path.splitext(filename)[1].lower()
-        icon = get_file_icon(file_ext)
-        size = os.path.getsize(file_path)
-
-    # Pedir confirmación
-    msg = f"{get_text('confirm_delete_title')}\n\n"
-    msg += f"{get_text(_item_key('confirm_delete_question', is_directory))}\n\n"
-    msg += f"{icon} {md_code(filename)}\n{get_text('file_actions_size', format_file_size(size))}\n\n"
-    if is_directory:
-        msg += f"{get_text('confirm_delete_folder_warning')}\n\n"
-    msg += get_text('confirm_delete_no_undo')
-
-    buttons = [
-        [
-            Button.inline(get_text("button_yes_delete"), data=f"confirmdelete:{file_id}"),
-            Button.inline(get_text("button_cancel"), data=f"fileact:{file_id}"),
-        ]
-    ]
-
-    await safe_edit(event, msg, buttons=buttons, parse_mode=PARSE_MODE)
-
-
-# Ids de /manage cuyo «Sí, eliminar» ya se ha atendido (o se está atendiendo),
-# con el (chat, mensaje) del botón que lo hizo
-deleted_file_ids = {}
-
-
-async def handle_confirm_delete(event):
-    """Elimina el archivo o carpeta confirmado"""
-    if await check_admin_and_warn(event):
-        return
-
-    await safe_answer(event)
-    stats.count("btn_manage_delete")
-    file_id = event.pattern_match.group(1).decode()
-    # El mensaje que tiene el botón: en un CallbackQuery, .id es el de la consulta
-    clicked = (event.chat_id, getattr(event, "message_id", None))
-
-    file_path = pending_file_actions.get(file_id)
-    if not file_path or not os.path.exists(file_path):
-        # Un doble toque en «Sí, eliminar»: el primero lo borra (o lo está
-        # borrando) y deja en el mensaje el resultado con sus botones, que el
-        # «no encontrado» del segundo tapaba. Solo en ese mismo mensaje: el id
-        # de un fichero es el mismo en todos los listados, y la confirmación
-        # de ese fichero en otro mensaje se quedaba preguntando sin respuesta
-        if file_path is None and deleted_file_ids.get(file_id) == clicked:
-            debug(f"[FILE_DELETE] {file_id} already deleted, ignoring repeated click")
-            return
-        await safe_edit(event, get_text("error_item_not_found_short"), buttons=_exit_row(), parse_mode=PARSE_MODE)
-        return
-
-    filename = _display_name(os.path.basename(file_path))
-    is_directory = os.path.isdir(file_path)
-    item_type = "folder" if is_directory else "file"
-    # El mismo icono que en la pregunta, no un 📄 para todo
-    icon = "📁" if is_directory else get_file_icon(os.path.splitext(filename)[1].lower())
-
-    # Se reclama antes de borrar: una carpeta se borra en otro hilo, y un
-    # segundo toque mientras tanto no debe lanzar otro borrado
-    pending_file_actions.pop(file_id, None)
-    deleted_file_ids[file_id] = clicked
-
-    try:
-        if is_directory:
-            # Eliminar carpeta y todo su contenido, en otro hilo: con muchos
-            # ficheros (o en un volumen de red) el bot no atendía nada más
-            await asyncio.to_thread(shutil.rmtree, file_path)
-        else:
-            # Eliminar archivo
-            os.remove(file_path)
-
-        msg = f"{get_text(_item_key('item_deleted_title', is_directory))}\n\n"
-        msg += f"{icon} {md_code(filename)}\n\n"
-        msg += get_text(_item_key('item_deleted_desc', is_directory))
-
-        # Si era la carpeta abierta, ya no se puede volver a ella
-        if is_directory:
-            nav_drop_folder(event, file_id)
-        await safe_edit(event, msg, buttons=_exit_row(nav_back(event, file_path)), parse_mode=PARSE_MODE)
-
-        debug(f"[FILE_DELETE] {item_type.capitalize()} deleted by user: {file_path}")
-    except Exception as e:
-        # No se ha borrado: el botón vuelve a valer para reintentarlo
-        pending_file_actions[file_id] = file_path
-        deleted_file_ids.pop(file_id, None)
-        error(f"[FILE_DELETE] Error deleting {item_type} {file_path}: {e}")
-        # El error lleva la ruta: en un bloque de código, para que un "__" del
-        # nombre no se tome por cursiva
-        await safe_edit(event, get_text(_item_key("error_deleting", is_directory), md_code(e)),
-                        buttons=_exit_row(f"fileact:{file_id}"), parse_mode=PARSE_MODE)
-
-
-async def handle_rename_file(event):
-    """Inicia el proceso de renombrado de archivo o carpeta"""
-    if await check_admin_and_warn(event):
-        return
-
-    await safe_answer(event)
-    stats.count("btn_manage_rename")
-    file_id = event.pattern_match.group(1).decode()
-
-    file_path = pending_file_actions.get(file_id)
-    if not file_path or not os.path.exists(file_path):
-        await safe_edit(event, get_text("error_item_not_found_short"), buttons=_exit_row(), parse_mode=PARSE_MODE)
-        return
-
-    filename = _display_name(os.path.basename(file_path))
-    is_directory = os.path.isdir(file_path)
-
-    # Guardar en pending_renames para capturar el siguiente mensaje
-    # Usamos una lista para permitir múltiples renombrados simultáneos
-    # (pulsar dos veces Renombrar en el mismo elemento no lo pide dos veces)
-    _forget_renames(event.sender_id, file_id)
-    # Un texto que se esperaba para otra cosa (una ruta, una plantilla) ya no
-    # se espera: la respuesta es para este renombrado
-    inputs.forget(event.sender_id)
-    if event.sender_id not in pending_renames:
-        pending_renames[event.sender_id] = []
-
-    pending_renames[event.sender_id].append({
-        "file_id": file_id,
-        "file_path": file_path,
-        "original_name": filename,
-        "message": event,  # Guardar el mensaje para borrarlo después
-        # En un CallbackQuery, .id es el de la consulta: el del mensaje con
-        # el botón (al que contesta el usuario) es .message_id
-        "message_id": getattr(event, "message_id", None),
-        # La respuesta solo vale en este chat, y la que no lo cita solo
-        # durante RENAME_TIMEOUT
-        "chat_id": event.chat_id,
-        "created": time.monotonic(),
-        "is_directory": is_directory
-    })
-
-    msg, buttons = await _rename_prompt(file_id, file_path, is_directory)
-    await safe_edit(event, msg, buttons=buttons, parse_mode=PARSE_MODE)
-
-
-async def _rename_prompt(file_id, file_path, is_directory, problem=None):
-    """El aviso que pide el nombre nuevo; con `problem`, por qué no valió el anterior."""
-    filename = _display_name(os.path.basename(file_path))
-    icon = _item_icon(filename, is_directory)
-    msg = f"{get_text(_item_key('rename_title', is_directory))}\n\n"
-    msg += f"{icon} {get_text('rename_current_name', md_code(filename))}\n\n"
-    msg += get_text(_item_key('rename_reply_with_new_name', is_directory))
-    if not is_directory:
-        msg += get_text('rename_include_extension')
-    msg += ".\n\n"
-    msg += get_text('rename_example', 'my_new_folder' if is_directory else 'my_new_video.mp4')
-
-    buttons = []
-    # Un nombre limpio para lo que parece una película o un episodio (ver
-    # name_parser): un toque en vez de escribirlo. En otro hilo: para un
-    # fichero de dentro de una carpeta hay que mirar qué más lleva
-    suggested = await asyncio.to_thread(fileops.suggest_for, file_path)
-    if suggested:
-        msg += f"\n\n{get_text('rename_suggestion', md_code(suggested))}"
-        buttons.append([Button.inline(get_text("button_use_suggestion"), data=f"fm:rs:{file_id}")])
-    if problem:
-        msg += f"\n\n{problem}"
-    buttons.append([Button.inline(get_text("button_cancel"), data=f"fileact:{file_id}")])
-    return msg, buttons
-
-
-def _item_icon(filename, is_directory):
-    return "📁" if is_directory else get_file_icon(os.path.splitext(filename)[1].lower())
-
-
-def rename_success_text(original_name, new_name, is_directory, subtitles=0):
-    """El mensaje de un renombrado hecho, con los subtítulos que se llevó."""
-    icon = _item_icon(new_name, is_directory)
-    msg = f"{get_text(_item_key('rename_success_title', is_directory))}\n\n"
-    msg += f"{icon} {get_text('rename_old_name', md_code(original_name))}\n"
-    msg += f"{icon} {get_text('rename_new_name', md_code(new_name))}\n\n"
-    msg += get_text(_item_key('rename_success_desc', is_directory))
-    if subtitles:
-        msg += f"\n{get_text('rename_subtitles_too', subtitles)}"
-    return msg
-
-
-async def handle_rename_input(event):
-    """Captura el nuevo nombre del archivo o carpeta y lo renombra"""
-    if not is_admin(event.sender_id):
-        return
-
-    # Obtener los renombrados pendientes del usuario a los que puede contestar
-    # este mensaje (ver _rename_requests)
-    user_renames = _rename_requests(event)
-    if not user_renames:
-        return
-
-    # Buscar el renombrado que corresponde al mensaje al que está respondiendo
-    rename_data = None
-
-    # Si el usuario está respondiendo a un mensaje, buscar ese mensaje específico
-    if event.reply_to_msg_id:
-        for data in user_renames:
-            if data.get("message_id") == event.reply_to_msg_id:
-                rename_data = data
-                break
-
-    # Si no está respondiendo o no se encontró, el último que se pidió: es el
-    # que el usuario tiene delante. Con el primero, un Renombrar olvidado en
-    # otro mensaje se llevaba el nombre y renombraba otro fichero
-    if rename_data is None:
-        rename_data = user_renames[-1]
-
-    # Eliminar el renombrado de los pendientes (si no quedan más, también la
-    # entrada del usuario)
-    _forget_renames(event.sender_id, rename_data["file_id"])
-
-    file_path = rename_data["file_path"]
-    file_id = rename_data["file_id"]
-    original_name = rename_data["original_name"]
-    rename_message = rename_data.get("message")  # Mensaje de "Renombrar archivo/carpeta"
-    is_directory = rename_data.get("is_directory", False)
-    # md_code separa con un espacio de ancho cero las comillas invertidas que
-    # cerrarían el bloque: si el usuario copia el nombre actual del mensaje,
-    # viaja con el texto y acababa, invisible, en el nombre del fichero
-    new_name = event.raw_text.strip().replace("`\u200b", "`")
-
-    # Lo que se conteste va a su tema del foro: el mensaje se borra ahora, y
-    # una respuesta a un mensaje borrado salía en General
-    topic = await get_topic(event)
-
-    # Borrar el mensaje del usuario con el nuevo nombre
-    try:
-        await event.delete()
-    except:
-        pass  # Si no se puede borrar, continuar de todos modos
-
-    async def show(msg, buttons):
-        """El resultado va en el propio aviso de Renombrar: borrarlo y mandar
-        otro mensaje hacía saltar el chat, y con la sugerencia no pasaba."""
-        if rename_message is not None:
-            await safe_edit(rename_message, msg, buttons=buttons, parse_mode=PARSE_MODE)
-        else:
-            await safe_send_message(event.chat_id, msg, buttons=buttons, parse_mode=PARSE_MODE, reply_to=topic)
-
-    async def ask_again(problem):
-        """El nombre no vale: se dice por qué en el mismo aviso y se sigue
-        esperando otro, sin tener que volver a pulsar Renombrar."""
-        if event.sender_id not in pending_renames:
-            pending_renames[event.sender_id] = []
-        pending_renames[event.sender_id].append({**rename_data, "created": time.monotonic()})
-        await show(*await _rename_prompt(file_id, file_path, is_directory, problem))
-
-    # Verificar que el elemento aún existe
-    if not os.path.exists(file_path):
-        await show(get_text("error_folder_gone" if is_directory else "error_file_gone"),
-                   _exit_row(nav_back(rename_message or event)))
-        return
-
-    # Validar el nuevo nombre
-    invalid = None
-    # Con un punto al principio se renombraba bien, pero los listados se
-    # saltan los ocultos y el fichero desaparecía del bot. Un salto de línea
-    # (el nombre pegado en dos líneas) se quedaba dentro del nombre. Y con una
-    # marca bidi, "Factura<U+202E>fdp.exe" se veía como "Facturaexe.pdf": se
-    # rechazan los mismos invisibles que sanitize_filename quita de lo que llega
-    if (not new_name or '/' in new_name or '\\' in new_name or new_name.startswith('.')
-            or has_invisible_chars(new_name)):
-        invalid = 'rename_invalid_chars'
-    # El sistema de ficheros limita el nombre en bytes, y su error repetía las
-    # dos rutas: con un texto largo pegado por error, el aviso pasaba del
-    # límite de Telegram y no llegaba
-    elif len(new_name.encode('utf-8')) > MAX_FILENAME_BYTES:
-        invalid = 'rename_too_long'
-    if invalid:
-        await ask_again(f"{get_text('rename_invalid_title')}\n{get_text(invalid)}")
-        return
-
-    # Construir nueva ruta
-    directory = os.path.dirname(file_path)
-    new_path = os.path.join(directory, new_name)
-
-    # Verificar si ya existe un elemento con ese nombre
-    if os.path.exists(new_path):
-        # Lo que ya existe puede ser de otro tipo (un fichero que se llama
-        # como una carpeta), así que el texto no dice cuál
-        await ask_again(f"{get_text('rename_already_exists_title')}\n"
-                        f"{get_text('rename_already_exists_desc', md_code(new_name))}")
-        return
-
-    try:
-        # Renombrar el archivo o carpeta. Si es un vídeo, sus subtítulos
-        # van con él: con otro nombre, el reproductor ya no los emparejaba
-        new_path, subtitles = fileops.rename_item(file_path, new_name)
-
-        # Los botones que apuntaban a la ruta vieja, a la nueva
-        repoint(file_path, new_path)
-
-        msg = rename_success_text(original_name, new_name, is_directory, subtitles)
-        await show(msg, _exit_row(nav_back(rename_message or event, new_path)))
-
-        debug(f"[FILE_RENAME] File renamed: {file_path} → {new_path}")
-    except Exception as e:
-        error(f"[FILE_RENAME] Error renaming file {file_path}: {e}")
-        msg = f"{get_text('rename_error_title')}\n\n"
-        # Sin las rutas que lleva el error del sistema: con un nombre largo
-        # el aviso pasaba del límite de Telegram
-        msg += get_text('rename_error_desc', md_code(getattr(e, 'strerror', None) or e))
-        await show(msg, _exit_row(f"fileact:{file_id}"))
+def extraction_folder_name(file_path):
+    """Nombre de la carpeta en la que se extrae un comprimido."""
+    filename = os.path.basename(file_path)
+    # Las partes de un RAR (.partN.rar, .rNN) van a la carpeta del juego
+    if rarfile.is_rarfile(file_path):
+        return clean_rar_base_name(filename)
+    lower = filename.lower()
+    for extension in DOUBLE_EXTENSIONS:
+        if lower.endswith(extension):
+            return filename[:-len(extension)]
+    return os.path.splitext(filename)[0]
 
 
 async def handle_extract_file(event):
@@ -1173,20 +795,19 @@ async def handle_extract_file(event):
     stats.count("btn_manage_extract")
     file_id = event.pattern_match.group(1).decode()
 
-    file_path = pending_file_actions.get(file_id)
-    if not file_path or not os.path.exists(file_path):
-        await safe_edit(event, get_text("error_file_not_found"), buttons=_exit_row(), parse_mode=PARSE_MODE)
+    file_path = await existing(event, file_id)
+    if file_path is None:
         return
 
     # Verificar que sea un archivo comprimido
     if not is_compressed_file(file_path):
-        await safe_edit(event, get_text("error_not_compressed"), buttons=_exit_row(f"fileact:{file_id}"), parse_mode=PARSE_MODE)
+        await safe_edit(event, get_text("error_not_compressed"), buttons=[leave_row(f"fileact:{file_id}")], parse_mode=PARSE_MODE)
         return
 
     # Verificar si es un ZIP split (no soportado). Con la ruta completa: con
     # el nombre suelto buscaba las partes en el directorio de trabajo
     if is_split_zip(file_path):
-        await safe_edit(event, get_text("error_split_zip_not_supported"), buttons=_exit_row(f"fileact:{file_id}"), parse_mode=PARSE_MODE)
+        await safe_edit(event, get_text("error_split_zip_not_supported"), buttons=[leave_row(f"fileact:{file_id}")], parse_mode=PARSE_MODE)
         return
 
     # Determinar la carpeta de extracción
@@ -1197,15 +818,15 @@ async def handle_extract_file(event):
     if os.path.exists(extracted_path):
         # Con vuelta a la ficha: sin botones, el error se la comía y había
         # que empezar otra vez desde /manage
-        await safe_edit(event, get_text("error_extraction_folder_exists", _display_name(os.path.basename(extracted_path))),
-                        buttons=_exit_row(f"fileact:{file_id}"), parse_mode=PARSE_MODE)
+        await safe_edit(event, get_text("error_extraction_folder_exists", os.path.basename(extracted_path)),
+                        buttons=[leave_row(f"fileact:{file_id}")], parse_mode=PARSE_MODE)
         return
 
     # O si ya va otra extracción camino de esa carpeta: una segunda pulsación
     # de Descomprimir, u otro comprimido que se extrae con el mismo nombre
     if extracted_path in extractions_in_progress:
-        await safe_edit(event, get_text("error_extraction_in_progress", _display_name(os.path.basename(extracted_path))),
-                        buttons=_exit_row(f"fileact:{file_id}"), parse_mode=PARSE_MODE)
+        await safe_edit(event, get_text("error_extraction_in_progress", os.path.basename(extracted_path)),
+                        buttons=[leave_row(f"fileact:{file_id}")], parse_mode=PARSE_MODE)
         return
 
     # Sin ningún await entre las comprobaciones y el registro: dos pulsaciones
@@ -1214,7 +835,8 @@ async def handle_extract_file(event):
 
     async def extract():
         try:
-            await _extract_and_report(event, file_id, file_path, extracted_path)
+            with unfinished.writing_in(download_path):
+                await _extract_and_report(event, file_id, file_path, extracted_path)
         finally:
             extractions_in_progress.discard(extracted_path)
 
@@ -1247,7 +869,7 @@ def _extraction_work_path(extracted_path):
 
 async def _extract_and_report(event, file_id, file_path, extracted_path):
     """Extrae `file_path` en `extracted_path` y cuenta el resultado en `event`."""
-    filename = _display_name(os.path.basename(file_path))
+    filename = display_name(os.path.basename(file_path))
     # Con extract.after=DELETE el comprimido se borra al acabar, por su ruta:
     # si durante la extracción se renombra y otro fichero ocupa su nombre, se
     # borraría ese otro sin haberlo extraído
@@ -1280,8 +902,8 @@ async def _extract_and_report(event, file_id, file_path, extracted_path):
         # en «Descomprimiendo…» para siempre
         warning(f"[EXTRACT] Could not create {work_path}, not extracting: {e}")
         shutil.rmtree(work_path, ignore_errors=True)
-        msg, buttons = get_extraction_message_and_buttons(False, filename, _display_name(extracted_path), file_id)
-        await safe_edit(event, msg, buttons=buttons, parse_mode=PARSE_MODE)
+        await safe_edit(event, extraction_failed_text(False, filename),
+                        buttons=[leave_row(f"fileact:{file_id}")], parse_mode=PARSE_MODE)
         return
 
     # Cerrada al grupo y a los demás mientras se extrae: unrar deja a cada
@@ -1339,41 +961,55 @@ async def _extract_and_report(event, file_id, file_path, extracted_path):
         extraction_done.set()
         await progress_task
 
+    failure = None
     if extract_result != True:
         # Lo que quedara de la extracción fallida está oculto: nadie lo borraría
         shutil.rmtree(work_path, ignore_errors=True)
+        failure = extraction_failed_text(extract_result, filename)
     elif not _rename_extraction(work_path, extracted_path):
-        buttons = [[
-            Button.inline(get_text("button_back_to_manage"), data=f"fileact:{file_id}"),
-            Button.inline(get_text("button_close"), data="close")
-        ]]
-        await safe_edit(event, get_text("error_extraction_folder_exists", _display_name(os.path.basename(extracted_path))),
-                        buttons=buttons, parse_mode=PARSE_MODE)
+        failure = get_text("error_extraction_folder_exists", os.path.basename(extracted_path))
+    if failure:
+        # El comprimido sigue ahí: se puede volver a su ficha
+        await safe_edit(event, failure, buttons=[leave_row(f"fileact:{file_id}")], parse_mode=PARSE_MODE)
         return
+    debug(f"[EXTRACT] File {filename} - Extracted to {extracted_path}")
 
-    # Usar función unificada para mensajes y botones
-    msg, buttons = get_extraction_message_and_buttons(extract_result, filename, _display_name(extracted_path), file_id)
-
+    text = extraction_done_text(filename, os.path.basename(extracted_path))
+    buttons = [leave_row(trail.back(event, file_path))]
     # Con un "qué hacer después" fijo en /settings, se hace sin preguntar
     after = settings.extract_after()
-    if extract_result == True and after != "ASK":
-        msg = msg.replace(get_text("extraction_ask_delete"), "").rstrip()
-        if after == "DELETE":
-            msg += "\n\n" + delete_compressed(file_path, archive_stat)
-            pending_file_actions.pop(file_id, None)
-        else:
-            msg += "\n\n" + kept_message(filename)
-        buttons = _exit_row(nav_back(event, file_path))
-        debug(f"[EXTRACT] extract after={after} for {filename}")
+    debug(f"[EXTRACT] extract after={after} for {filename}")
+    if after == "DELETE":
+        text += "\n\n" + await asyncio.to_thread(delete_compressed, file_path, archive_stat)
+        pending_file_actions.pop(file_id, None)
+    elif after == "KEEP":
+        text += "\n\n" + kept_message(filename)
+    else:
+        offer_button(event, f"compressed:{file_id}")
+        text += "\n\n" + get_text("extraction_ask_delete")
+        buttons.insert(0, [
+            Button.inline(get_text("extraction_delete_compressed"), data=f"delcompressed:{file_id}", style=DELETE),
+            Button.inline(get_text("extraction_keep_compressed"), data=f"keepcompressed:{file_id}"),
+        ])
+    await safe_edit(event, text, buttons=buttons, parse_mode=PARSE_MODE)
 
-    elif extract_result == True:
-        # Se pregunta qué hacer con el comprimido: el «Volver» de debajo, a su carpeta
-        buttons = buttons[:-1] + _exit_row(nav_back(event, file_path))
 
-    await safe_edit(event, msg, buttons=buttons, parse_mode=PARSE_MODE)
+# Los fallos de extract_file() que tienen su propia explicación
+EXTRACTION_FAILURES = ("missing_parts", "corrupted", "password", "no_space")
 
-    if extract_result == True:
-        debug(f"[EXTRACT] File {filename} - Extracted to {extracted_path}")
+
+def extraction_failed_text(result, filename):
+    """Por qué no se ha descomprimido `filename` (`result` es lo que dio extract_file)."""
+    kind = result if result in EXTRACTION_FAILURES else "error"
+    return (f"{get_text(f'extraction_{kind}_title')}\n📄 {md_code(filename)}\n\n"
+            f"{get_text(f'extraction_{kind}_desc')}")
+
+
+def extraction_done_text(filename, folder):
+    return "\n".join([get_text("extraction_success_title"), rich_text.table([
+        (get_text("extraction_file"), md_code(filename)),
+        (get_text("extraction_folder"), md_code(folder)),
+    ])])
 
 
 def _set_folder_mode(fd, mode):
@@ -1433,7 +1069,7 @@ def delete_compressed(file_path, expected_stat=None):
 
     Con `expected_stat` (un os.stat del comprimido) solo se borra si en esa
     ruta sigue ese mismo fichero."""
-    filename = _display_name(os.path.basename(file_path))
+    filename = display_name(os.path.basename(file_path))
     try:
         if expected_stat is not None and not os.path.samestat(os.stat(file_path), expected_stat):
             warning(f"[FILE_DELETE] {file_path} was replaced by another file, not deleting it")
@@ -1449,7 +1085,7 @@ def delete_compressed(file_path, expected_stat=None):
             msg += get_text('files_deleted_count', len(parts))
             # Con sus nombres, para que se vea qué se ha llevado. Solo los
             # primeros (ver MAX_LISTED_PARTS)
-            names = [f"📄 {md_code(_display_name(os.path.basename(part)))}" for part in parts[:MAX_LISTED_PARTS]]
+            names = [f"📄 {md_code(os.path.basename(part))}" for part in parts[:MAX_LISTED_PARTS]]
             if len(parts) > MAX_LISTED_PARTS:
                 names.append(get_text('files_deleted_more', len(parts) - MAX_LISTED_PARTS))
             msg += "\n\n" + "\n".join(names)
@@ -1495,25 +1131,20 @@ def _rar_volumes(file_path):
 
 
 async def handle_compressed_file_action(event):
-    """Maneja la acción de eliminar o conservar el archivo comprimido después de extraer"""
+    """Elimina o conserva el comprimido después de extraerlo."""
     if await check_admin_and_warn(event):
         return
-
     await safe_answer(event)
     action = event.pattern_match.group(1).decode()
     file_id = event.pattern_match.group(2).decode()
-
-    file_path = pending_file_actions.get(file_id)
-    if not file_path or not os.path.exists(file_path):
-        await safe_edit(event, get_text("error_file_not_found"), buttons=_exit_row(), parse_mode=PARSE_MODE)
+    if not press_button(event, f"compressed:{file_id}"):
         return
-
-    filename = _display_name(os.path.basename(file_path))
-
+    path = await existing(event, file_id)
+    if path is None:
+        return
     if action == "delcompressed":
-        msg = delete_compressed(file_path)
+        text = await asyncio.to_thread(delete_compressed, path)
         pending_file_actions.pop(file_id, None)
     else:  # keepcompressed
-        msg = kept_message(filename)
-
-    await safe_edit(event, msg, buttons=_exit_row(nav_back(event, file_path)), parse_mode=PARSE_MODE)
+        text = kept_message(os.path.basename(path))
+    await safe_edit(event, text, buttons=[leave_row(trail.back(event, path))], parse_mode=PARSE_MODE)

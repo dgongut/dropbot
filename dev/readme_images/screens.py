@@ -3,8 +3,8 @@
 Salen del código del bot, así que una imagen dice lo que dice el bot. Lo
 inventado son los ficheros: películas y una serie que cualquiera puede
 compartir. Solo tiene sentido en el contenedor de readme_images.sh, que monta
-vacías las carpetas en las que escribe. Cada pantalla va, en los dos idiomas,
-con su texto en HTML y sus botones, a un fichero que carga page.html.
+vacías las carpetas en las que escribe. Cada pantalla va, en los dos idiomas, a
+un fichero que carga page.html, en el mismo HTML que se le manda a Telegram.
 """
 
 import asyncio
@@ -19,15 +19,14 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, REPO)
 os.environ.update({"TELEGRAM_TOKEN": "1:fake", "TELEGRAM_ADMIN": "1", "TELEGRAM_API_ID": "1", "TELEGRAM_API_HASH": "fake"})
 
-import telethon
-from telethon.extensions import html, markdown
+from utils import rich_client
 
-telethon.TelegramClient = MagicMock(return_value=MagicMock(on=lambda *args, **kwargs: lambda function: function))
+rich_client.RichTelegramClient = MagicMock(return_value=MagicMock(on=lambda *args, **kwargs: lambda function: function))
 
 import dropbot
 import folders
 import settings
-from handlers import arrivals, files, home, manage, picker
+from handlers import arrivals, files, home, manage, pages, picker
 from handlers import settings as settings_screens
 from state import register_manage_action
 
@@ -78,7 +77,7 @@ async def nothing(*args, **kwargs):
     return None
 
 
-for module in (dropbot, arrivals, files, home, manage, picker, settings_screens):
+for module in (dropbot, arrivals, files, home, manage, pages, picker, settings_screens):
     for name in ("safe_edit", "safe_reply", "safe_respond", "safe_reply_in_topic", "safe_send_message"):
         if hasattr(module, name):
             setattr(module, name, record(1))
@@ -153,10 +152,10 @@ async def screens(language):
 
     found["explorer"] = await last(files.open_folder(event(), register_manage_action("/video")))
     found["find"] = await last(files.send_find(event(), "pioneer", None))
-    film = register_manage_action("/video/Sintel.2010.1080p.BluRay.x264.mkv")
+    film = register_manage_action("/video/Nosferatu (1922) - 1080p.mkv")
     found["file"] = await last(manage.show_file_actions(event(), film))
     found["move"] = await last(files.start_move(event(), film))
-    found["rename"] = await manage._rename_prompt(film, "/video/Sintel.2010.1080p.BluRay.x264.mkv", False)
+    found["rename"] = await last(manage.show_file_actions(event(), register_manage_action("/video/Sintel.2010.1080p.BluRay.x264.mkv")))
     for path, size in IN_PACK.items():
         put(path, size)
     found["rename_all"] = await last(files.rename_folder_preview(event(), register_manage_action(PACK)))
@@ -165,10 +164,8 @@ async def screens(language):
     found["links"] = settings_screens.build_links()
     found["quality"] = settings_screens.build_url_quality()
 
-    def rows(buttons):
-        buttons = buttons or []
-        return [[button.text for button in (row if isinstance(row, (list, tuple)) else [row])] for row in buttons]
-    return {name: {"text": html.unparse(*markdown.parse(text)), "rows": rows(buttons)} for name, (text, buttons) in found.items()}
+    return {name: rich_client.rich_html(text, buttons) or f"<p>{rich_client.plain_html(text)}</p>".replace("\n", "<br>")
+            for name, (text, buttons) in found.items()}
 
 
 async def main():

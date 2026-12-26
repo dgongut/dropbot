@@ -34,12 +34,16 @@ import stats
 from basic import md_code
 from config import EXTENSIONS_TORRENT
 from handlers import picker
+from handlers.files import move_error_text
+from handlers.manage import item_label, item_name
 from logger import debug, warning
 from state import arrivals, claim, repoint, short_id, was_claimed
 from translations import PARSE_MODE, get_text
+from utils import rich_text
+from utils.buttons import SUGGESTED, shorten_path
 from utils.file_helpers import format_file_size
 from utils.telegram_helpers import (
-    check_admin_and_warn, get_topic, outlive_handler, safe_answer, safe_delete, safe_edit,
+    check_admin_and_warn, get_topic, outlive_handler, remove_message, safe_answer, safe_edit,
     safe_send_message,
 )
 
@@ -156,7 +160,7 @@ async def _offer(event, arrangement):
     arrival_id = short_id("a")
     if arrangement.conflict:
         lines.append(get_text("arrival_conflict", arrangement.conflict))
-        buttons.append([Button.inline(get_text("arrival_button_replace"), data=f"arr:rep:{arrival_id}"),
+        buttons.append([Button.inline(get_text("arrival_button_replace"), data=f"arr:rep:{arrival_id}", style=SUGGESTED),
                         Button.inline(get_text("arrival_button_keep_both"), data=f"arr:x:{arrival_id}")])
     elif arrangement.undo:
         buttons.append([Button.inline(get_text("arrival_button_undo"), data=f"arr:undo:{arrival_id}"),
@@ -165,8 +169,9 @@ async def _offer(event, arrangement):
     elif settings.ask_folder():
         # Preguntar siempre: el selector, con la carpeta de la serie delante
         picker_id = picker.open_picker(
-            "place", get_text("arrival_ask_title", name), payload={"path": path},
-            suggested=arrangement.candidates, exclude=os.path.dirname(path))
+            "place", get_text("arrival_ask_title", item_label(path), os.path.dirname(path)), payload={"path": path},
+            suggested=arrangement.candidates, exclude=os.path.dirname(path),
+            leave=get_text("arrival_button_stay"))
         await picker.send(event.chat_id, picker_id, topic)
         return
     elif arrangement.candidates:
@@ -179,8 +184,8 @@ async def _offer(event, arrangement):
             # así, sin afirmar que es de esa serie
             lines.append(get_text("arrival_series_guess"))
         for index, directory in enumerate(arrangement.candidates):
-            buttons.append([Button.inline(get_text("arrival_button_move", picker.short_path(directory, 28)),
-                                          data=f"arr:mv:{arrival_id}:{index}")])
+            buttons.append([Button.inline(get_text("arrival_button_move", shorten_path(directory, 28)),
+                                          data=f"arr:mv:{arrival_id}:{index}", style=SUGGESTED)])
             lines.append(f"📂 {md_code(directory)}")
         buttons.append([Button.inline(get_text("arrival_button_stay"), data=f"arr:x:{arrival_id}")])
     if not buttons:
@@ -191,7 +196,7 @@ async def _offer(event, arrangement):
         "undo": arrangement.undo,
         "candidates": arrangement.candidates,
     }
-    text = "\n".join([get_text("arrival_title", name), ""] + lines)
+    text = "\n".join([item_label(path), ""] + lines)
     await safe_send_message(event.chat_id, text, buttons=buttons, parse_mode=PARSE_MODE, reply_to=topic)
 
 
@@ -230,7 +235,7 @@ async def handle_arrival_callback(event):
         return
     await safe_answer(event)
     if action == "x":
-        await safe_delete(event)
+        await remove_message(event)
         return
     path = arrival["path"]
     if not os.path.isfile(path):
@@ -264,10 +269,9 @@ async def _replace(event, path, new_name):
         await asyncio.to_thread(_replace_previous, path, new_name)
     except OSError as e:
         warning(f"[ARRIVAL] Could not replace {new_name}: {e}")
-        text = f"{get_text('rename_error_title')}\n\n{get_text('rename_error_desc', md_code(e.strerror or e))}"
-        await safe_edit(event, text, parse_mode=PARSE_MODE)
+        await safe_edit(event, get_text("rename_error", md_code(e.strerror or e)), parse_mode=PARSE_MODE)
         return
-    await safe_edit(event, get_text("arrival_replace_done", new_name), parse_mode=PARSE_MODE)
+    await safe_edit(event, get_text("arrival_replace_done", rich_text.literal(new_name)), parse_mode=PARSE_MODE)
 
 
 async def _move(event, path, target, done_key):
@@ -280,14 +284,10 @@ async def _move(event, path, target, done_key):
         return
     except (fileops.MoveError, OSError) as e:
         warning(f"[ARRIVAL] Could not move {path} to {target}: {e}")
-        if isinstance(e, fileops.MoveError):
-            reason = get_text(f"move_error_{e.code}", e.detail or name)
-        else:
-            reason = get_text("move_error_os", e.strerror or e)
-        await safe_edit(event, f"{get_text('move_error_title')}\n\n{reason}", parse_mode=PARSE_MODE)
+        await safe_edit(event, f"{get_text('move_error_title')}\n\n{move_error_text(e, name)}", parse_mode=PARSE_MODE)
         return
     repoint(path, new_path)
-    await safe_edit(event, get_text(done_key, name, directory), parse_mode=PARSE_MODE)
+    await safe_edit(event, get_text(done_key, item_name(new_path), directory), parse_mode=PARSE_MODE)
 
 
 async def _place_chosen(event, chosen, target):
@@ -296,5 +296,5 @@ async def _place_chosen(event, chosen, target):
         await safe_edit(event, get_text("error_file_does_not_exist_user"), parse_mode=PARSE_MODE)
         return
     stats.count("btn_arrival_place")
-    await safe_edit(event, get_text("moving", os.path.basename(path)), parse_mode=PARSE_MODE)
+    await safe_edit(event, get_text("moving", item_name(path), target), parse_mode=PARSE_MODE)
     await outlive_handler(_move(event, path, target, "move_done"))

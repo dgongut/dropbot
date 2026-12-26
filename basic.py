@@ -51,7 +51,7 @@ def md_code(text):
     en línea como siempre; lo que sí, en un bloque ```...```, donde una comilla
     suelta no cierra nada (Telegram lo pinta como bloque aparte, pero entero).
     """
-    text = str(text)
+    text = display_name(str(text))
     if '`' not in text:
         return f'`{text}`'
     # Dentro del bloque solo cierran tres comillas seguidas, y una comilla al
@@ -76,6 +76,22 @@ FORBIDDEN_FILENAME_CHARS = re.compile(rf'[<>:"/\\|?*{_INVISIBLE_CHARS}]')
 # Invisibles que solo se quitan de los extremos: dentro del nombre los usan
 # algunos alfabetos. ZWJ y ZWNJ no están porque forman emoji compuestos
 INVISIBLE_EDGE_CHARS = '\u200b\u2060\ufeff'
+
+
+def display_name(name):
+    """El nombre de un fichero tal como se puede enseñar en Telegram.
+
+    Un nombre que no es UTF-8 en disco (un ZIP de Windows descomprimido en el
+    host, un FTP con otro juego de caracteres) llega de os.listdir con
+    sustitutos que no se pueden codificar, y el listado entero fallaba al
+    enviarse. Esos bytes se enseñan como "\\xe9"; para operar con el fichero
+    se sigue usando la ruta de verdad.
+    """
+    try:
+        return os.fsencode(name).decode("utf-8", "backslashreplace")
+    except UnicodeEncodeError:
+        # Un sustituto suelto que no viene del disco
+        return name.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def has_invisible_chars(name):

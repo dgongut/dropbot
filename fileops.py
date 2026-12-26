@@ -20,12 +20,14 @@ import shutil
 import stat
 import unicodedata
 from collections import namedtuple
+from functools import lru_cache
 
 import folders
 import name_parser
 import settings
 from basic import MAX_FILENAME_BYTES, has_invisible_chars
 from logger import debug, warning
+from utils import unfinished
 from utils.file_helpers import (
     COPY_CHUNK_BYTES, EXTRACTING_SUFFIX, move_to_unique_path, partial_name,
 )
@@ -71,8 +73,13 @@ def tree_size(path):
     return total
 
 
-def _is_inside(path, parent):
-    return path == parent or path.startswith(parent.rstrip("/") + "/")
+def count_items(folder):
+    """Cuántas (carpetas, archivos) visibles lleva una carpeta, a cualquier nivel."""
+    in_folders = files = 0
+    for _, names, listed in _walk(folder):
+        in_folders += len(names)
+        files += len(listed)
+    return in_folders, files
 
 
 def _check_movable(path):
@@ -128,7 +135,7 @@ def move_item(source, target_dir):
     if os.path.dirname(source_real) == target_real:
         raise MoveError("same")
     is_directory = os.path.isdir(source) and not os.path.islink(source)
-    if is_directory and _is_inside(target_real, source_real):
+    if is_directory and folders.is_inside(target_real, source_real):
         raise MoveError("inside")
     target = os.path.join(target_dir, name)
     if os.path.lexists(target):
@@ -151,6 +158,13 @@ def move_item(source, target_dir):
     size = tree_size(source)
     if size > shutil.disk_usage(target_dir).free:
         raise MoveError("space")
+    with unfinished.writing_in(target_dir):
+        return _copy_across(source, target_dir, target, is_directory)
+
+
+def _copy_across(source, target_dir, target, is_directory):
+    """Lo de move_item cuando el destino está en otro dispositivo."""
+    name = os.path.basename(target)
     if not is_directory:
         if not stat.S_ISREG(os.lstat(source).st_mode):
             raise MoveError("special", name)
@@ -160,7 +174,7 @@ def move_item(source, target_dir):
 
     _check_movable(source)
     # Con el sufijo de las extracciones a medias: si el bot se para a mitad de
-    # la copia, el arranque borra el oculto (ver remove_partial_extractions)
+    # la copia, el arranque borra el oculto (ver unfinished.py)
     hidden = os.path.join(target_dir, partial_name(f"move-{os.getpid()}-{abs(hash(source)) % 100000}{EXTRACTING_SUFFIX}"))
     try:
         _copy_tree(source, hidden)
@@ -175,6 +189,36 @@ def move_item(source, target_dir):
         warning(f"[MOVE] {source} was copied to {target} but could not be removed completely")
     debug(f"[MOVE] {source} -> {target} (copied across devices)")
     return target
+
+
+# ---------------------------------------------------------------------------
+# Eliminar, y varios a la vez
+# ---------------------------------------------------------------------------
+
+def delete_item(path):
+    """Elimina un fichero o una carpeta con todo lo que lleva. De un enlace a
+    una carpeta solo el enlace: lo que hay al otro lado no es suyo."""
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    else:
+        os.remove(path)
+
+
+def outermost(paths):
+    """Esas rutas, sin las que están dentro de otra de ellas.
+
+    Una búsqueda encuentra a la vez una carpeta y lo que lleva dentro. Al
+    actuar sobre todo, lo de dentro va ya con su carpeta: por separado, tras
+    mover o eliminar la carpeta ya no estaba, y contaba como un fallo.
+    """
+    kept = set()
+    for path in sorted(paths, key=len):
+        parent = os.path.dirname(path)
+        while parent not in kept and parent != os.path.dirname(parent):
+            parent = os.path.dirname(parent)
+        if parent not in kept:
+            kept.add(path)
+    return [path for path in paths if path in kept]
 
 
 # ---------------------------------------------------------------------------
@@ -203,10 +247,31 @@ def naming():
     }
 
 
+@lru_cache(maxsize=20000)
+def _ask_parser(suggest, name, options):
+    """Lo que dice name_parser. Con memoria: un listado mira si hay algo que
+    renombrar cada vez que se pinta, y los nombres son casi siempre los mismos."""
+    return suggest(name, **dict(options))
+
+
+def _suggestion(suggest, name, **context):
+    return _ask_parser(suggest, name, (*naming().items(), *context.items()))
+
+
+@lru_cache(maxsize=5000)
+def _metadata(name):
+    return name_parser.parse_metadata(name)
+
+
 def usable_name(name):
-    """Si `name` vale como nombre de fichero o de carpeta."""
-    return bool(name) and "/" not in name and "\\" not in name and not name.startswith(".") \
-        and not has_invisible_chars(name) and len(name.encode("utf-8")) <= MAX_FILENAME_BYTES
+    """Si `name` vale como nombre de fichero o de carpeta. Lo que sale de uno
+    que no es UTF-8, no: conservaría lo que lo hace ilegible."""
+    try:
+        size = len(name.encode("utf-8")) if name else 0
+    except UnicodeEncodeError:
+        return False
+    return 0 < size <= MAX_FILENAME_BYTES and "/" not in name and "\\" not in name and not name.startswith(".") \
+        and not has_invisible_chars(name)
 
 
 def _usable(suggested, current):
@@ -216,18 +281,55 @@ def _usable(suggested, current):
 def suggest_name(name):
     """La sugerencia para un nombre suelto (lo que llega, o lo que cuelga de
     una carpeta de descarga), o None si no hay nada que sugerir."""
-    return _usable(name_parser.suggest_name(name, **naming()), name)
+    return _usable(_suggestion(name_parser.suggest_name, name), name)
 
 
-def top_item(path):
-    """El elemento que cuelga de una carpeta de descarga y contiene a `path`
-    (él mismo, si cuelga directamente). Lo que no está bajo ninguna carpeta
-    conocida es su propio contexto."""
-    root = folders.root_of(os.path.dirname(path))
+# Carpetas que son un trozo de lo que lleva la de encima, y no dicen de qué
+_PART_FOLDER = re.compile(
+    r"extras?|bonus|featurettes?|specials?|especiales|behind the scenes|deleted scenes|trailers?|samples?"
+    r"|subs?|subtitles?|subt[ií]tulos?|(?:dis[ck]o?|cd|dvd|part|parte|vol|volumen?)[\W_]*\d+", re.IGNORECASE)
+
+
+def _is_part(folder):
+    """Si una carpeta no lleva título («T1», «Extras»): lo da la de encima."""
+    return not _metadata(folder)["title"] or _PART_FOLDER.fullmatch(folder) is not None
+
+
+def _says_what_it_holds(folder):
+    """Si el nombre de una carpeta es el de una película o una serie, y no
+    podría ser también «Series» o «Pendientes»."""
+    fields = _metadata(folder)
+    return bool(fields["title"] and (fields["is_series"] or fields["year"] or fields["resolution"]))
+
+
+def _same_title(folder, other):
+    titles = [name_parser.comparable_text(_metadata(name)["title"]) for name in (folder, other)]
+    return bool(titles[0]) and titles[0] == titles[1]
+
+
+def _context(directory, default=None):
+    """La carpeta que da contexto a los nombres de lo que hay en `directory`.
+
+    Es la más cercana que lleva un título: de `Series/Mad Men/T1`, «Mad Men». Si
+    la de encima es de lo mismo, esa, que puede saber más:
+    `Mad.Men.2007.COMPLETE.1080p/Mad.Men.S01`. En una carpeta conocida no hay
+    contexto: ahí cada cosa va por su cuenta. Donde no llega ninguna conocida se
+    mira solo hasta `default`.
+    """
+    root = folders.root_of(directory)
+    if root == directory:
+        return None
     if root is None:
-        return path
-    relative = os.path.relpath(path, root)
-    return os.path.join(root, relative.split(os.sep)[0])
+        if default is None:
+            return None
+        root = os.path.dirname(default)
+    names = os.path.relpath(directory, root).split(os.sep)
+    last = len(names) - 1
+    while last > 0 and _is_part(names[last]):
+        last -= 1
+    while last > 0 and _same_title(names[last - 1], names[last]):
+        last -= 1
+    return os.path.join(root, *names[:last + 1])
 
 
 def _video_count(top, limit=2):
@@ -244,38 +346,49 @@ def _video_count(top, limit=2):
     return count
 
 
-def _suggest_file(path, top, single_video):
-    """La sugerencia para un vídeo de dentro de `top`, que le da contexto."""
-    name = os.path.basename(path)
-    if not is_video(name):
+def _suggest_file(path, context, single_video):
+    """La sugerencia para un vídeo de dentro de `context`.
+
+    En un torrent, el nombre de la carpeta dice qué es lo que lleva. En un
+    disco puede ser «Series» o «Pendientes», y "Mad.Men.S01E02.mkv" pasaba a
+    llamarse "1x02 - Series.mkv": si la carpeta no lo dice y el fichero se
+    identifica solo, vale su propio nombre.
+    """
+    name, parent, holder = os.path.basename(path), os.path.dirname(path), os.path.basename(context)
+    if not is_video(name) or name_parser.is_sample_file(os.path.relpath(path, context)):
         return None
-    parent = os.path.dirname(path)
-    folder_name = os.path.basename(parent) if parent != top else None
-    if name_parser.is_sample_file(os.path.relpath(path, top)):
-        return None
-    suggested = name_parser.suggest_file_name(
-        name, parent_name=os.path.basename(top), single_video=single_video, folder_name=folder_name, **naming())
-    return _usable(suggested, name)
+    if not _says_what_it_holds(holder):
+        own = _suggestion(name_parser.suggest_name, name)
+        if own:
+            return _usable(own, name)
+    return _usable(_suggestion(name_parser.suggest_file_name, name, parent_name=holder, single_video=single_video,
+                               folder_name=os.path.basename(parent) if parent != context else None), name)
 
 
-def _suggest_folder(path, top):
-    """La sugerencia para una subcarpeta de `top` (una de temporada)."""
-    name = os.path.basename(path)
-    return _usable(name_parser.suggest_folder_name(name, parent_name=os.path.basename(top), **naming()), name)
+def _suggest_folder(path, context):
+    """La sugerencia para una carpeta de dentro de `context`: una de temporada,
+    o una que se identifica sola, con la misma regla que un fichero."""
+    name, holder = os.path.basename(path), os.path.basename(context)
+    titled = _metadata(name)["title"] and not _says_what_it_holds(holder)
+    return _usable(_suggestion(name_parser.suggest_folder_name, name, parent_name=None if titled else holder), name)
+
+
+def _suggest(path, is_directory, context, single_video):
+    """La sugerencia para un elemento, con su contexto ya mirado (ver _context)."""
+    if context is None:
+        # Cuelga de una carpeta conocida: solo cuenta su propio nombre
+        name = os.path.basename(path)
+        return suggest_name(name) if is_directory or is_video(name) else None
+    return _suggest_folder(path, context) if is_directory else _suggest_file(path, context, single_video)
 
 
 def suggest_for(path):
     """La sugerencia para un fichero o una carpeta del servidor, o None."""
-    name = os.path.basename(path)
-    top = top_item(path)
     is_directory = os.path.isdir(path)
-    if top == path or not os.path.isdir(top):
-        if not is_directory and not is_video(name):
-            return None
-        return suggest_name(name)
-    if is_directory:
-        return _suggest_folder(path, top)
-    return _suggest_file(path, top, _video_count(top) == 1)
+    context = _context(os.path.dirname(path))
+    single_video = context is not None and not is_directory and is_video(os.path.basename(path)) \
+        and _video_count(context) == 1
+    return _suggest(path, is_directory, context, single_video)
 
 
 # ---------------------------------------------------------------------------
@@ -315,6 +428,22 @@ def subtitle_renames(video_path, new_name, siblings=None):
     return renames
 
 
+def name_taken(target, path):
+    """Si `target`, el nombre nuevo de `path`, ya lo tiene otro.
+
+    En un disco que no distingue mayúsculas (un NAS por SMB), al cambiar solo
+    las de un nombre lo que se encuentra ahí es él mismo, y no está ocupado.
+    """
+    if not os.path.lexists(target):
+        return False
+    try:
+        itself = (target != path and os.path.basename(target).casefold() == os.path.basename(path).casefold()
+                  and os.path.samestat(os.lstat(target), os.lstat(path)))
+    except OSError:
+        return True
+    return not itself
+
+
 def rename_item(path, new_name):
     """Renombra un fichero o carpeta y, si es un vídeo, sus subtítulos con él.
 
@@ -323,7 +452,7 @@ def rename_item(path, new_name):
     """
     folder = os.path.dirname(path)
     target = os.path.join(folder, new_name)
-    if os.path.lexists(target):
+    if name_taken(target, path):
         raise FileExistsError(new_name)
     companions = []
     if os.path.isfile(path) and is_video(os.path.basename(path)):
@@ -359,27 +488,57 @@ def _walk(top):
         yield directory, names, sorted(name for name in files if not name.startswith("."))
 
 
+def _walk_with_context(top):
+    """_walk, con lo que hace falta para sugerir nombres de cada carpeta:
+    (carpeta, subcarpetas, ficheros, contexto, si el contexto lleva un solo vídeo)."""
+    single_videos = {None: False}
+    for directory, names, files in _walk(top):
+        context = _context(directory, default=top)
+        if context not in single_videos:
+            single_videos[context] = _video_count(context) == 1
+        yield directory, names, files, context, single_videos[context]
+
+
+def anything_to_rename(top):
+    """Si hay algo dentro de una carpeta a lo que sugerirle un nombre."""
+    known = folders.known()
+    for directory, names, files, context, single_video in _walk_with_context(top):
+        if any(_suggest(os.path.join(directory, name), False, context, single_video) for name in files):
+            return True
+        for name in names:
+            path = os.path.join(directory, name)
+            if not folders.is_protected(path, known) and _suggest(path, True, context, False):
+                return True
+    return False
+
+
 def build_plan(top, include_top=True):
     """El plan para renombrar de una vez una carpeta: ella misma (con
-    `include_top`), sus subcarpetas de temporada y los vídeos, cada uno con
-    sus subtítulos. Para un fichero suelto, él y sus subtítulos."""
+    `include_top`), sus subcarpetas y los vídeos, cada uno con sus subtítulos.
+    Para un fichero suelto, él y sus subtítulos.
+
+    A cada cosa le toca el mismo nombre que se le sugiere en su ficha, se
+    planee desde la carpeta que se planee: el contexto no es `top` (ver
+    _context). Las carpetas de descarga y las favoritas no se tocan: los
+    ajustes apuntan a ellas.
+    """
     if not os.path.isdir(top):
         suggested = suggest_for(top)
         if not suggested:
             return RenamePlan([], [], 0)
-        if os.path.lexists(os.path.join(os.path.dirname(top), suggested)):
+        if name_taken(os.path.join(os.path.dirname(top), suggested), top):
             return RenamePlan([], [], 1)
         return RenamePlan([(top, suggested)] + subtitle_renames(top, suggested), [], 0)
 
+    known = folders.known()
     files_plan = []
     folders_plan = []
     skipped = 0
-    single_video = _video_count(top) == 1
-    for directory, names, files in _walk(top):
+    for directory, names, files, context, single_video in _walk_with_context(top):
         taken = set(names) | set(files)
         for name in files:
             path = os.path.join(directory, name)
-            suggested = _suggest_file(path, top, single_video)
+            suggested = _suggest(path, False, context, single_video)
             if not suggested:
                 continue
             taken.discard(name)
@@ -398,7 +557,8 @@ def build_plan(top, include_top=True):
                 taken.add(companion)
                 files_plan.append((subtitle_path, companion))
         for name in names:
-            suggested = _suggest_folder(os.path.join(directory, name), top)
+            path = os.path.join(directory, name)
+            suggested = None if folders.is_protected(path, known) else _suggest(path, True, context, False)
             if not suggested:
                 continue
             taken.discard(name)
@@ -407,12 +567,12 @@ def build_plan(top, include_top=True):
                 taken.add(name)
                 continue
             taken.add(suggested)
-            folders_plan.append((os.path.join(directory, name), suggested))
+            folders_plan.append((path, suggested))
     folders_plan.sort(key=lambda item: item[0].count(os.sep), reverse=True)
-    if include_top:
-        suggested = suggest_name(os.path.basename(top))
+    if include_top and not folders.is_protected(top, known):
+        suggested = suggest_for(top)
         if suggested:
-            if os.path.lexists(os.path.join(os.path.dirname(top), suggested)):
+            if name_taken(os.path.join(os.path.dirname(top), suggested), top):
                 skipped += 1
             else:
                 folders_plan.append((top, suggested))
@@ -439,7 +599,7 @@ def apply_plan(plan, on_renamed=None):
         for path, new_name in items:
             target = os.path.join(os.path.dirname(path), new_name)
             try:
-                if os.path.lexists(target):
+                if name_taken(target, path):
                     raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST))
                 os.rename(path, target)
                 done += 1

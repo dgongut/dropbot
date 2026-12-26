@@ -163,7 +163,7 @@ class TestComandos:
         (kind, text, kwargs), = sent_messages
         data = [button_data(b) for row in kwargs["buttons"] for b in row]
         assert data[-1] == b"close" and not any(d.startswith(b"managecat:") for d in data)
-        tops = quiet_bot.manage_handlers.top_folders()
+        tops = quiet_bot.files_handlers.trail.top_folders()
         if len(tops) == 1:
             assert tops[0] in text and b"home:main" in data
         else:
@@ -846,7 +846,7 @@ class TestMain:
     def test_conecta_en_main_con_el_token_y_no_al_importar(self, dropbot, started, run_async):
         """Al conectar llega lo pendiente (catch_up), y al importar aún no
         estaban registrados los handlers: se volvía a perder."""
-        dropbot.TelegramClient.return_value.start.assert_not_called()
+        dropbot.RichTelegramClient.return_value.start.assert_not_called()
 
         run_async(dropbot.main())
 
@@ -1073,7 +1073,7 @@ class TestSesionDeTelegram:
         tumbaba el bot. Y sin catch_up cada arranque empezaba desde ese
         momento: lo que el admin mandó durante un reinicio o una actualización
         no se procesaba nunca, y nada lo decía."""
-        _, options = dropbot.TelegramClient.call_args
+        _, options = dropbot.RichTelegramClient.call_args
 
         assert options["connection_retries"] < 0
         assert options["catch_up"] is True

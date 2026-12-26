@@ -15,10 +15,10 @@ Los ajustes se abren con su propio botón (`cfg:main`, ver handlers/settings.py)
 from telethon import Button, events
 
 import stats
-from handlers import files, inputs, manage
-from handlers.navigation import HOME, exit_row, home_button
-from state import manage_trails
+from handlers import files, inputs, trail
+from handlers.navigation import HOME, exit_row
 from translations import PARSE_MODE, get_text
+from utils.buttons import close
 from utils.telegram_helpers import (
     check_admin_and_warn, safe_answer, safe_edit,
 )
@@ -32,7 +32,7 @@ def init(bot, version=""):
     global _version
     _version = version
     bot.on(events.CallbackQuery(pattern=b"home:(.+)"))(handle_home)
-    inputs.register("find", handle_find_input)
+    inputs.register("find", handle_find_input, _show_menu)
 
 
 def build_menu():
@@ -41,18 +41,9 @@ def build_menu():
          Button.inline(get_text("home_button_find"), data="home:find")],
         [Button.inline(get_text("home_button_settings"), data="cfg:main"),
          Button.inline(get_text("home_button_about"), data="home:about")],
-        [Button.inline(get_text("button_close"), data="close")],
+        [close()],
     ]
     return get_text("welcome_message"), buttons
-
-
-async def _leave(event):
-    """Lo que el mensaje tuviera a medias se suelta al cambiar de pantalla."""
-    user_id = event.sender_id
-    own_message = getattr(event, "message_id", None)
-    manage._forget_renames_of_message(user_id, event.chat_id, own_message)
-    inputs.forget_message(user_id, event.chat_id, own_message)
-    manage_trails.pop(manage._trail_key(event), None)
 
 
 async def handle_home(event):
@@ -60,21 +51,26 @@ async def handle_home(event):
         return
     await safe_answer(event)
     action = event.pattern_match.group(1).decode(errors="replace")
-    await _leave(event)
+    trail.forget(event)
     stats.count(f"btn_home_{action}" if action in ("manage", "find", "about") else "btn_home_main")
 
     if action == "manage":
         # El explorador: las carpetas del servidor, o la única que haya
         await files.explorer_root(event)
     elif action == "find":
+        await safe_edit(event, f"{get_text('find_prompt')}\n\n{inputs.hint(event)}",
+                        buttons=[[Button.inline(get_text("button_cancel"), data=HOME)]], parse_mode=PARSE_MODE)
         inputs.ask(event, "find")
-        await safe_edit(event, get_text("find_prompt"), buttons=[[home_button()]], parse_mode=PARSE_MODE)
     elif action == "about":
         text = f'{get_text("version", _version)}\n\n{get_text("donate")}'
         await safe_edit(event, text, buttons=[exit_row()], parse_mode=PARSE_MODE, link_preview=False)
     else:
-        text, buttons = build_menu()
-        await safe_edit(event, text, buttons=buttons, parse_mode=PARSE_MODE)
+        await _show_menu(event)
+
+
+async def _show_menu(event, data=None):
+    text, buttons = build_menu()
+    await safe_edit(event, text, buttons=buttons, parse_mode=PARSE_MODE)
 
 
 async def handle_find_input(event, text, pending, topic):

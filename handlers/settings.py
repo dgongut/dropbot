@@ -9,7 +9,7 @@ detrás:
     cfg:telshow               estadísticas: ver qué se envía
     cfg:fk:<tipo>             carpetas: la de un tipo (fkp la cambia, fkd la devuelve
                               a la de por defecto)
-    cfg:favadd, cfg:favdel:<n>  carpetas favoritas: añadir y quitar
+    cfg:favadd, cfg:favdel:<clave>  carpetas favoritas: añadir y quitar
     cfg:tple:<plantilla>, cfg:tplr, cfg:tplrc  plantillas de renombrado: editar una,
                               restaurarlas (pregunta) y sí, restaurarlas
 
@@ -18,6 +18,8 @@ mano no puede escribir una clave cualquiera en settings.json.
 """
 
 import json
+import os
+import zlib
 
 from telethon import Button, events
 
@@ -30,11 +32,13 @@ import store
 from basic import md_code
 from config import DOWNLOAD_PATH, DOWNLOAD_PATHS, downloads_persistent
 from handlers import inputs, picker
-from handlers.navigation import home_button
+from handlers.navigation import HOME
 from logger import debug, warning
 from translations import PARSE_MODE, get_text
+from utils import rich_text
+from utils.buttons import DELETE, close, leave_row, option, shorten_path
 from utils.telegram_helpers import (
-    check_admin_and_warn, for_another_bot, get_topic, is_file_message, safe_answer, safe_delete,
+    check_admin_and_warn, for_another_bot, get_topic, is_file_message, remove_message, safe_answer,
     safe_edit, safe_send_message, warn_not_admin,
 )
 
@@ -113,20 +117,12 @@ def init(bot, on_change=None):
     bot.on(events.CallbackQuery(pattern=b"cfg:(.+)"))(handle_settings_callback)
     picker.register("kindfolder", _kind_folder_chosen, _kind_folder_cancelled)
     picker.register("favorite", _favorite_chosen, _favorite_cancelled)
-    inputs.register("template", handle_template_input)
+    inputs.register("template", handle_template_input, _template_cancelled)
 
 
 # ---------------------------------------------------------------------------
 # Cómo se muestra cada valor
 # ---------------------------------------------------------------------------
-
-def _on_off(value):
-    return "✅" if value else "❌"
-
-
-def _mark(selected):
-    return "✅ " if selected else ""
-
 
 def _language_label(code):
     return settings.LANGUAGE_NAMES.get(code, code)
@@ -182,15 +178,17 @@ def _current(field):
 # Pantallas
 # ---------------------------------------------------------------------------
 
-def _navigation(back="main"):
+def _navigation(screen="main"):
     """La última fila: un paso atrás, y salir. Siempre las dos."""
-    return [Button.inline(get_text("button_back"), data=f"cfg:{back}"),
-            Button.inline(get_text("button_close"), data="cfg:close")]
+    return leave_row(f"cfg:{screen}")
 
 
 def _rows(rows):
-    """Una fila por ajuste: (clave del texto, valor que muestra, pantalla que abre)."""
-    return [[Button.inline(get_text(key, *([] if value is None else [value])), data=f"cfg:{screen}")]
+    """Una fila por ajuste: (clave del texto, valor que muestra, pantalla que
+    abre). De lo que solo está activado o no, el valor es True o False, y lo
+    dice el color."""
+    return [[option(get_text(key, *([] if value is None or isinstance(value, bool) else [value])), value is True,
+                    f"cfg:{screen}")]
             for key, value, screen in rows]
 
 
@@ -203,12 +201,12 @@ def build_main():
         ("settings_row_video", _choice_label("hw", settings.ffmpeg_hw()), "video"),
         ("settings_row_ext", _choice_label("ext", settings.extract_after()), "ext"),
         ("settings_row_folders", sum(1 for kind in FOLDER_ORDER if DOWNLOAD_PATHS[kind] != DOWNLOAD_PATH), "folders"),
-        ("settings_row_rename", _on_off(settings.auto_rename()), "ren"),
+        ("settings_row_rename", settings.auto_rename(), "ren"),
         ("settings_row_series", _series_label(), "ser"),
-        ("settings_row_telemetry", _on_off(stats.is_on()), "tel"),
+        ("settings_row_telemetry", stats.is_on(), "tel"),
     ])
     # Al menú principal (el de /start), o cerrar
-    buttons.append([home_button(), Button.inline(get_text("button_close"), data="cfg:close")])
+    buttons.append(leave_row(HOME))
 
     lines = [get_text("settings_title")]
     if store.settings_unreadable():
@@ -223,14 +221,17 @@ def build_main():
 
 
 def build_picker(field):
-    """Una lista de valores con el actual marcado."""
+    """Una lista de valores, con el actual en verde."""
     current = _current(field)
     buttons = []
     row = []
     per_row = PER_ROW.get(field, 1)
     for value in _choices(field):
-        row.append(Button.inline(f"{_mark(value == current)}{_choice_label(field, value)}",
-                                 data=f"cfg:set:{field}:{_token(value)}"))
+        # Lo que no es un número no cabe al lado de los demás
+        if value is None:
+            buttons.append([option(_choice_label(field, value), current is None, f"cfg:set:{field}:{_token(value)}")])
+            continue
+        row.append(option(_choice_label(field, value), value == current, f"cfg:set:{field}:{_token(value)}"))
         if len(row) == per_row:
             buttons.append(row)
             row = []
@@ -251,9 +252,9 @@ def build_video():
 
 
 def _toggle(field, text_key):
-    """Un interruptor, con su estado en la propia etiqueta."""
+    """Un interruptor: en verde si está activado."""
     on = bool(settings.get(TOGGLES[field][0]))
-    return Button.inline(f"{_on_off(on)} {get_text(text_key)}", data=f"cfg:set:{field}:{0 if on else 1}")
+    return option(get_text(text_key), on, f"cfg:set:{field}:{0 if on else 1}")
 
 
 def build_links():
@@ -296,20 +297,22 @@ def build_playlists():
 def build_folders():
     chosen = folders.chosen_paths()
     lines = [get_text("settings_folders_title"), "", get_text("settings_folders_help"), ""]
+    rows = []
     buttons = []
     row = []
     for kind in FOLDER_ORDER:
         path = DOWNLOAD_PATHS[kind]
         # ✏️ elegida aquí, 📌 por su volumen, 📂 a la general
         icon = "✏️" if kind in chosen else ("📌" if path != DOWNLOAD_PATH else "📂")
-        lines.append(get_text("settings_folder_line", get_text(f"settings_folder_{kind}"), path, icon))
-        row.append(Button.inline(get_text(f"settings_folder_{kind}"), data=f"cfg:fk:{kind}"))
+        name = get_text(f"settings_folder_{kind}")
+        rows.append((f"{icon} {name}", md_code(path)))
+        row.append(Button.inline(name, data=f"cfg:fk:{kind}"))
         if len(row) == 2:
             buttons.append(row)
             row = []
     if row:
         buttons.append(row)
-    lines += ["", get_text("settings_folders_how")]
+    lines += [rich_text.table(rows), "", get_text("settings_folders_how")]
     buttons.append([Button.inline(get_text("settings_row_favorites", len(folders.favorites())), data="cfg:fav")])
     buttons.append([_toggle("ask", "settings_row_ask")])
     buttons.append([_toggle("space", "settings_row_space")])
@@ -333,12 +336,18 @@ def build_kind_folder(kind):
     return "\n".join(lines), buttons
 
 
+def _favorite_key(path):
+    """Lo que identifica a una favorita en su botón. No es su posición: en un
+    doble toque, el segundo quitaba la que había pasado a ocupar su sitio."""
+    return f"{zlib.crc32(os.fsencode(path)):08x}"
+
+
 def build_favorites():
     favorites = folders.favorites()
     lines = [get_text("settings_fav_title"), "", get_text("settings_fav_help"), "",
              get_text("settings_fav_hint" if favorites else "settings_fav_empty")]
-    buttons = [[Button.inline(f"🗑 {picker.short_path(path)}", data=f"cfg:favdel:{index}")]
-               for index, path in enumerate(favorites)]
+    buttons = [[Button.inline(f"🗑️ {shorten_path(path)}", data=f"cfg:favdel:{_favorite_key(path)}", style=DELETE)]
+               for path in favorites]
     buttons.append([Button.inline(get_text("button_fav_add"), data="cfg:favadd")])
     buttons.append(_navigation("folders"))
     return "\n".join(lines), buttons
@@ -347,7 +356,7 @@ def build_favorites():
 def _series_label():
     if settings.series_direct():
         return get_text("settings_series_direct")
-    return get_text("settings_series_suggest") if settings.series_suggest() else _on_off(False)
+    return get_text("settings_series_suggest" if settings.series_suggest() else "settings_series_off")
 
 
 def build_rename():
@@ -389,13 +398,12 @@ def build_templates():
     return "\n".join(lines), buttons
 
 
-def build_template_prompt(kind, problem=None):
-    lines = [get_text(f"settings_tpl_{kind}"), "", get_text("settings_tpl_ask"), "",
-             get_text("settings_tpl_now"), md_code(_template(kind)),
-             get_text("settings_tpl_example", _template_preview(kind)), "", get_text("settings_tpl_fields")]
-    if problem:
-        lines += ["", problem]
-    return "\n".join(lines), [[Button.inline(get_text("button_back"), data="cfg:tpl")]]
+def build_template_prompt(kind, hint, problem=None):
+    """Pide una plantilla. `hint` es cómo se contesta (ver inputs.hint)."""
+    lines = [get_text(f"settings_tpl_ask_{kind}"), "", get_text("settings_tpl_now", _template(kind)),
+             get_text("settings_tpl_example", _template_preview(kind)), "", get_text("settings_tpl_fields"), "",
+             *([problem, ""] if problem else []), hint]
+    return "\n".join(lines), [[Button.inline(get_text("button_cancel"), data="cfg:tpl")]]
 
 
 def build_telemetry():
@@ -415,8 +423,7 @@ def build_telemetry():
         lines += ["", get_text("settings_telemetry_forced_env", forced)]
     else:
         on = stats.is_on()
-        buttons.append([Button.inline(f"{_on_off(on)} {get_text('button_telemetry_toggle')}",
-                                      data=f"cfg:set:tel:{0 if on else 1}")])
+        buttons.append([option(get_text("button_telemetry_toggle"), on, f"cfg:set:tel:{0 if on else 1}")])
     buttons.append([Button.inline(get_text("button_telemetry_show"), data="cfg:telshow")])
     buttons.append(_navigation())
     return "\n".join(lines), buttons
@@ -428,7 +435,7 @@ def build_telemetry_preview():
     text = f'{get_text("telemetry_preview")}\n\n```\n{body}\n```'
     if hidden:
         text += f'\n{get_text("telemetry_preview_truncated", hidden)}'
-    return text, [[Button.inline(get_text("button_close"), data="cfg:close")]]
+    return text, [[close()]]
 
 
 def build_screen(screen):
@@ -485,9 +492,10 @@ async def handle_settings_callback(event):
     parts = event.pattern_match.group(1).decode(errors="replace").split(":")
     action = parts[0]
 
+    # El Cerrar de los ajustes de antes de la 4.2, que siga abierto en un chat
     if action == "close":
         await safe_answer(event)
-        await safe_delete(event)
+        await remove_message(event)
         return
 
     if action == "telshow":
@@ -501,39 +509,35 @@ async def handle_settings_callback(event):
         await _apply(event, parts[1], parts[2])
         return
 
-    # Cualquier botón deja de esperar la plantilla que se iba a escribir
-    inputs.forget(event.sender_id, "template")
-
     if action in ("fk", "fkp", "fkd") and len(parts) == 2 and parts[1] in FOLDER_ORDER:
         await _kind_folder_action(event, action, parts[1])
         return
 
     if action == "favadd":
         await safe_answer(event)
-        await picker.show(event, picker.open_picker("favorite", get_text("settings_fav_add_title")))
+        await picker.show(event, picker.open_picker("favorite", get_text("settings_fav_add_title"),
+                                                    hidden=folders.favorites()))
         return
 
-    if action == "favdel" and len(parts) == 2 and parts[1].isdigit():
-        favorites = folders.favorites()
-        if int(parts[1]) < len(favorites):
-            folders.remove_favorite(favorites[int(parts[1])])
-            stats.count("btn_settings_fav")
+    if action == "favdel" and len(parts) == 2:
+        for path in folders.favorites():
+            if _favorite_key(path) == parts[1]:
+                folders.remove_favorite(path)
+                stats.count("btn_settings_fav")
         await _answer_saved(event)
         await _repaint(event, "fav")
         return
 
     if action == "tple" and len(parts) == 2 and parts[1] in settings.TEMPLATE_KINDS:
         await safe_answer(event)
-        inputs.ask(event, "template", kind=parts[1])
-        text, buttons = build_template_prompt(parts[1])
-        await safe_edit(event, text, buttons=buttons, parse_mode=PARSE_MODE, link_preview=False)
+        await _ask_template(event, parts[1])
         return
 
     if action == "tplr":
         # Se pregunta antes: un toque borraba las tres plantillas escritas a mano
         await safe_answer(event)
-        buttons = [[Button.inline(get_text("button_tpl_reset_confirm"), data="cfg:tplrc"),
-                    Button.inline(get_text("button_cancel"), data="cfg:tpl")]]
+        buttons = [[Button.inline(get_text("button_tpl_reset_confirm"), data="cfg:tplrc", style=DELETE)],
+                   _navigation("tpl")]
         await safe_edit(event, get_text("settings_tpl_reset_ask"), buttons=buttons, parse_mode=PARSE_MODE,
                         link_preview=False)
         return
@@ -636,6 +640,15 @@ def _template_problem(template):
     return None
 
 
+async def _ask_template(event, kind, problem=None):
+    await _show(event, build_template_prompt(kind, inputs.hint(event), problem))
+    inputs.ask(event, "template", kind=kind)
+
+
+async def _template_cancelled(message, data):
+    await _show(message, build_templates())
+
+
 async def handle_template_input(event, text, pending, topic):
     """La plantilla escrita a mano: se guarda si vale, y si no se dice por qué."""
     kind = pending["data"]["kind"]
@@ -643,8 +656,7 @@ async def handle_template_input(event, text, pending, topic):
     problem = _template_problem(text)
     if problem:
         # Se sigue esperando: lo normal es corregirla y volver a mandarla
-        inputs.ask(message, "template", kind=kind)
-        await _show(message, build_template_prompt(kind, problem))
+        await _ask_template(message, kind, problem)
         return
     settings.put(f"rename.template_{kind}", text)
     debug(f"[SETTINGS] rename.template_{kind} set")

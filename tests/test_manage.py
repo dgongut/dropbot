@@ -1,4 +1,4 @@
-"""Flujos de /list y /manage: listar, ver acciones, renombrar, borrar, extraer.
+"""Flujos de la ficha de /manage: ver acciones, renombrar, borrar, extraer.
 
 Estos tests son la red de seguridad de un grupo de handlers que antes no tenía
 ninguna: comprueban el resultado observable de cada uno (qué se envía, qué
@@ -150,7 +150,7 @@ class TestRenombrado:
         run_async(dropbot.handle_rename_file(event))
 
         pending = dropbot.pending_renames[event.sender_id]
-        assert pending and pending[0]["file_path"] == target
+        assert pending and dropbot.pending_file_actions[pending[0]["file_id"]] == target
 
     def test_el_nombre_nuevo_renombra_el_fichero(
         self, managed, make_event, run_async

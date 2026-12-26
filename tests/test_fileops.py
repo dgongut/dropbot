@@ -202,6 +202,19 @@ class TestSugerencia:
         os.makedirs(folder)
         assert fileops.suggest_for(folder) == "Mad Men (2007) - 1080p"
 
+    def test_un_fichero_que_se_identifica_solo_no_toma_el_nombre_de_una_carpeta_cualquiera(self, library):
+        """En un torrent la carpeta dice qué lleva; en un disco puede ser
+        «Series», y el episodio pasaba a llamarse "1x02 - Series.mkv"."""
+        path = _touch(os.path.join(library.base, "Series", "Mad.Men.S01E02.720p.mkv"))
+        assert fileops.suggest_for(path) == "1x02 - Mad Men - 720p.mkv"
+
+        # La de un pack sí lo dice, y mejor que unas siglas
+        path = _touch(os.path.join(library.base, "Game.of.Thrones.S01.720p", "got.s01e01.720p.mkv"))
+        assert fileops.suggest_for(path) == "1x01 - Game of Thrones - 720p.mkv"
+        # Y la de una serie completa lo que el fichero se calla
+        path = _touch(os.path.join(library.base, "Breaking Bad", "s01e01.mkv"))
+        assert fileops.suggest_for(path) == "1x01 - Breaking Bad.mkv"
+
     @pytest.mark.parametrize("name", ["", ".oculto", "a/b", "a\\b", "x‮y.mkv", "a" * 300])
     def test_un_nombre_que_no_vale_no_se_sugiere(self, name):
         assert not fileops.usable_name(name)
@@ -325,6 +338,138 @@ class TestRenombrarTodo:
 
         assert len(plan.files) == 4 and len(plan.folders) == 2
         assert fileops.apply_plan(plan)[2] == []
+
+
+    @pytest.mark.parametrize("opened", ["", "Breaking Bad", "Breaking Bad/Season 1"])
+    def test_se_abra_la_carpeta_que_se_abra_el_nombre_es_el_de_su_ficha(self, library, opened):
+        """El contexto salía de la carpeta desde la que se pedía: desde la de
+        descargas, los episodios pasaban a llamarse como ella ("1x01 -
+        downloads.mkv"), y desde la de temporada no había nada que renombrar."""
+        path = _touch(os.path.join(library.base, "Breaking Bad", "Season 1", "01.mkv"))
+        _touch(os.path.join(library.base, "Breaking Bad", "Season 1", "02.mkv"))
+
+        plan = fileops.build_plan(os.path.join(library.base, opened) if opened else library.base, include_top=False)
+
+        assert dict(plan.files)[path] == fileops.suggest_for(path) == "1x01 - Breaking Bad.mkv"
+
+    @pytest.mark.parametrize("path, name", [
+        ("Series/The Wire S01 1080p/01.mkv", "1x01 - The Wire - 1080p.mkv"),
+        ("Series/The Wire S01 1080p", "T1 - The Wire - 1080p"),
+        ("Series/Mad Men/T1/02.mkv", "1x02 - Mad Men.mkv"),
+        ("Series/Mad Men/T1", "T1 - Mad Men"),
+        ("Series/Breaking.Bad.S02.1080p/bb.s02e01.mkv", "2x01 - Breaking Bad - 1080p.mkv"),
+        ("Series/Lost/Disc 1/s01e01.mkv", "1x01 - Lost.mkv"),
+        ("Series/House.S01E01.720p.mkv", "1x01 - House - 720p.mkv"),
+        ("Pelis 2019/Fargo/T1/01.mkv", "1x01 - Fargo.mkv"),
+        ("Peliculas/The.Matrix.1999.1080p/matrix-rip.mkv", "The Matrix (1999) - 1080p.mkv"),
+        # La de encima es de lo mismo y sabe la resolución
+        ("Mad.Men.2007.COMPLETE.1080p/Mad.Men.S01/Mad.Men.S01E01.mkv", "1x01 - Mad Men - 1080p.mkv"),
+    ])
+    def test_el_titulo_no_sale_de_la_carpeta_de_la_categoria(self, library, path, name):
+        """«Series» o «Peliculas» no dicen de qué es lo que llevan: el título es
+        el de la carpeta más cercana que tenga uno."""
+        full = os.path.join(library.base, path)
+        _touch(full if path.endswith(".mkv") else os.path.join(full, "01.mkv"))
+
+        plan = fileops.build_plan(library.base, include_top=False)
+
+        assert dict(plan.files + plan.folders)[full] == fileops.suggest_for(full) == name
+        assert fileops.anything_to_rename(library.base)
+
+    def test_con_todo_en_su_sitio_no_hay_nada_que_renombrar(self, library):
+        _touch(os.path.join(library.base, "Series", "Mad Men", "T1 - Mad Men", "1x01 - Mad Men - 720p.mkv"))
+        _touch(os.path.join(library.base, "notas.txt"))
+
+        assert not fileops.anything_to_rename(library.base)
+        assert fileops.build_plan(library.base, include_top=False) == fileops.RenamePlan([], [], 0)
+
+    def test_las_carpetas_a_las_que_apuntan_los_ajustes_no_se_renombran(self, library):
+        season = os.path.join(library.media, "Mad.Men.2007.COMPLETE", "Mad.Men.S01.1080p")
+        _touch(os.path.join(season, "Mad.Men.S01E01.1080p.mkv"))
+        folders.add_favorite(season)
+        folders.add_favorite(library.media)
+
+        plan = fileops.build_plan(os.path.dirname(season))
+
+        assert plan.folders == [] and len(plan.files) == 1
+
+    def test_cambiar_solo_las_mayusculas_no_choca_consigo_mismo(self, library, monkeypatch):
+        """En un disco que no las distingue (un NAS por SMB), el nombre nuevo
+        «ya existía»: era él mismo."""
+        path = _touch(os.path.join(library.base, "peli.mkv"))
+        other = _touch(os.path.join(library.base, "otra.mkv"))
+        real = os.lstat
+        monkeypatch.setattr(fileops.os.path, "lexists", lambda target: True)
+        monkeypatch.setattr(fileops.os, "lstat",
+                            lambda target: real(path if str(target).lower() == path.lower() else target))
+
+        assert not fileops.name_taken(os.path.join(library.base, "Peli.mkv"), path)
+        assert fileops.name_taken(other, path)
+        assert fileops.name_taken(path, path)
+
+
+class TestVarios:
+    def test_lo_de_dentro_de_otro_no_va_aparte(self):
+        paths = ["/d/Serie", "/d/Serie/01.mkv", "/d/Serie/T1/02.mkv", "/d/Serie 2", "/d/otra/Serie.mkv"]
+
+        assert fileops.outermost(paths) == ["/d/Serie", "/d/Serie 2", "/d/otra/Serie.mkv"]
+
+    def test_eliminar_un_enlace_a_una_carpeta_no_toca_lo_que_hay_al_otro_lado(self, library):
+        """Daba un error, «Cannot call rmtree on a symbolic link»."""
+        kept = _touch(os.path.join(library.video, "Serie", "01.mkv"))
+        link = os.path.join(library.base, "enlace")
+        os.symlink(os.path.dirname(kept), link)
+
+        fileops.delete_item(link)
+
+        assert not os.path.lexists(link) and os.path.exists(kept)
+
+    def test_cuenta_lo_que_lleva_una_carpeta(self, library):
+        for name in ("a.mkv", "T1/b.mkv", "T1/Extras/c.mkv", ".oculto", ".git/x"):
+            _touch(os.path.join(library.base, "Serie", name))
+
+        assert fileops.count_items(os.path.join(library.base, "Serie")) == (2, 3)
+
+
+class TestMoverInterrumpido:
+    def test_el_siguiente_arranque_sabe_donde_quedo_a_medias(self, library, monkeypatch):
+        """El oculto de una copia entre discos se quedaba para siempre en una
+        subcarpeta de la biblioteca: el arranque solo miraba las de descarga."""
+        from utils import unfinished
+        from utils.file_helpers import remove_partial_extractions
+
+        monkeypatch.setattr(fileops, "_same_device", lambda *args: False)
+        target = os.path.join(library.media, "Series", "Mad Men")
+        os.makedirs(target)
+        _touch(os.path.join(library.base, "T1", "01.mkv"))
+        real_copy = fileops._copy_tree
+        seen = []
+
+        def copy(source, destination):
+            real_copy(source, destination)
+            # Lo que leería el bot si se parara justo ahora
+            seen.append((unfinished.left_by_last_run(), os.listdir(target)))
+
+        monkeypatch.setattr(fileops, "_copy_tree", copy)
+        fileops.move_item(os.path.join(library.base, "T1"), target)
+
+        [(left, hidden)] = seen
+        assert left == [target] and len(hidden) == 1 and hidden[0].startswith(".")
+        assert unfinished.left_by_last_run() == [], "acabado, no queda nada que limpiar"
+        # Y con eso el arranque lo encuentra
+        os.makedirs(os.path.join(target, hidden[0]))
+        remove_partial_extractions(target)
+        assert os.listdir(target) == ["T1"]
+
+    @pytest.mark.parametrize("content", [None, "", "[]", "{", '{"folders": 3}'])
+    def test_sin_apuntes_o_con_uno_roto_arranca_igual(self, config_dir, content):
+        from utils import unfinished
+
+        path = config_dir / "state" / unfinished.FILE
+        if content is not None:
+            path.write_text(content)
+
+        assert unfinished.left_by_last_run() == []
 
 
 class TestBuscar:

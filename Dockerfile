@@ -85,8 +85,9 @@ RUN apt-get update && \
     # Instalar dependencias de Python antes de limpiar pip
     # En Ubuntu 26.04 con Python 3.14, necesitamos --break-system-packages para pip en contenedores
     pip3 install --no-cache-dir --break-system-packages -r /app/requirements.txt && \
-    # Limpiar archivos temporales y cache (mantener wget y ca-certificates para descargas HTTPS)
-    rm -rf /tmp/* && \
+    # Limpiar archivos temporales y cache (mantener wget y ca-certificates para descargas HTTPS),
+    # y las imágenes del README con lo que las dibuja, que vienen en el zip y pesan más que el bot
+    rm -rf /tmp/* /app/assets /app/dev && \
     apt-get remove -y python3-pip curl unzip && \
     apt-get autoremove -y && \
     apt-get clean && \

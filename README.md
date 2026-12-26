@@ -15,9 +15,24 @@
   <a href="./README_EN.md">ReadMe in English</a>
 </h3>
 
-![alt text](https://github.com/dgongut/pictures/blob/main/dropbot/mockup.png)
+![DropBot](assets/cover-es.png)
 
 Descarga archivos directamente en tu servidor a su carpeta correspondiente
+
+<!-- dockerhub:skip -->
+<table>
+  <tr>
+    <th width="33%">🗂️ <code>/manage</code></th>
+    <th width="33%">🔎 <code>/find</code></th>
+    <th width="33%">⚙️ <code>/settings</code></th>
+  </tr>
+  <tr>
+    <td><img src="assets/manage-es.png" alt="Explorador de archivos con una carpeta abierta"></td>
+    <td><img src="assets/find-es.png" alt="Resultados de una búsqueda"></td>
+    <td><img src="assets/settings-es.png" alt="Pantalla de ajustes"></td>
+  </tr>
+</table>
+<!-- /dockerhub:skip -->
 
 - ✅ Mándale un archivo y lo guarda en su carpeta: vídeo, audio (también notas de voz), fotos, torrents, libros o el resto
 - ✅ Mándale un enlace de YouTube, Instagram, TikTok, Twitter y 1800+ sitios más y descarga el vídeo o el audio
@@ -108,6 +123,10 @@ Ojo con los enlaces de terceros: en los directos, el bot no sigue una redirecci�
 <details>
 <summary>⚙️ Ajustes de <code>/settings</code></summary>
 
+<!-- dockerhub:skip -->
+![Ajustes de los enlaces y de su calidad](assets/links-es.png)
+<!-- /dockerhub:skip -->
+
 Se guardan en `settings.json`, dentro de `/config`, y se aplican al momento, sin reiniciar el contenedor.
 
 | AJUSTE | VALOR |
@@ -170,6 +189,10 @@ En `/manage` cada carpeta se abre como en un explorador: una que está dentro de
 <details>
 <summary>🗂️ Gestionar lo que hay en el servidor: mover, renombrar, buscar</summary>
 
+<!-- dockerhub:skip -->
+![Acciones sobre un archivo, y elegir a qué carpeta moverlo](assets/files-es.png)
+<!-- /dockerhub:skip -->
+
 `/manage` es un explorador de lo que hay en tus carpetas:
 
 - **Carpetas.** Tocar una carpeta la abre; ⬆️ Subir vuelve a la de encima y 🔧 Esta carpeta abre sus acciones. Los listados largos van por páginas.
@@ -185,6 +208,10 @@ El bot solo guarda y mueve dentro de volúmenes montados: una carpeta que no est
 
 <details>
 <summary>✏️ Renombrado inteligente</summary>
+
+<!-- dockerhub:skip -->
+![Renombrar una película con la sugerencia, y una serie entera](assets/rename-es.png)
+<!-- /dockerhub:skip -->
 
 Al pulsar ✏️ Renombrar, el bot sugiere un nombre limpio:
 
@@ -214,6 +241,10 @@ Es el mismo motor de [Torrent-Controller-Bot](https://github.com/dgongut/torrent
 
 <details>
 <summary>🧭 Carpeta de la serie</summary>
+
+<!-- dockerhub:skip -->
+![Un episodio que se propone mover con los demás, y otro que va directo](assets/series-es.png)
+<!-- /dockerhub:skip -->
 
 Cuando llega un episodio o un pack de temporada, el bot busca en tus carpetas otros de la misma serie. Compara el título sin tener en cuenta mayúsculas, tildes ni puntuación (`Chicago.Fire.S14E04`, `14x03 - Chicago Fire.mkv` y `chicago fire s14e02` son la misma), y si los dos nombres llevan año, tiene que coincidir. Nunca hace coincidencias parciales: `Chicago Fire` y `Chicago Med` son series distintas.
 
@@ -359,6 +390,8 @@ dropbot/
     │   ├── limiter.py
     │   ├── mounts.py
     │   └── telegram_helpers.py
+    ├── dev
+    │   └── readme_images.sh       # vuelve a dibujar las imágenes de este README
     ├── tests                      # pytest; ver más abajo
     └── locale
         ├── en.json

@@ -35,6 +35,8 @@ ENV
 .DS_Store
 
 # Documentation
+assets
+dev
 README.md
 *.md
 docs/

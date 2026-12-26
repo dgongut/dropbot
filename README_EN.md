@@ -15,9 +15,22 @@
   ReadMe in English
 </h3>
 
-![alt text](https://github.com/dgongut/pictures/blob/main/dropbot/mockup.png)
+![DropBot](assets/cover-en.png)
 
 Download files straight to your server, each into its own folder
+
+<table>
+  <tr>
+    <th width="33%">🗂️ <code>/manage</code></th>
+    <th width="33%">🔎 <code>/find</code></th>
+    <th width="33%">⚙️ <code>/settings</code></th>
+  </tr>
+  <tr>
+    <td><img src="assets/manage-en.png" alt="File explorer with a folder open"></td>
+    <td><img src="assets/find-en.png" alt="Results of a search"></td>
+    <td><img src="assets/settings-en.png" alt="Settings screen"></td>
+  </tr>
+</table>
 
 - ✅ Send it a file and it stores it in its folder: video, audio (voice notes too), photos, torrents, books or everything else
 - ✅ Send it a YouTube, Instagram, TikTok, Twitter or 1800+ other sites link and it downloads the video or the audio
@@ -103,6 +116,8 @@ Careful with links from third parties: for direct links, the bot does not follow
 <details>
 <summary>⚙️ <code>/settings</code></summary>
 
+![Settings for links and their quality](assets/links-en.png)
+
 They are kept in `settings.json`, inside `/config`, and apply at once, without restarting the container.
 
 | SETTING | VALUE |
@@ -165,6 +180,8 @@ In `/manage` each folder opens like in a file browser: one that sits inside anot
 <details>
 <summary>🗂️ Managing what is on the server: move, rename, search</summary>
 
+![Actions on a file, and choosing the folder to move it to](assets/files-en.png)
+
 `/manage` is a browser for what is in your folders:
 
 - **Folders.** Tapping a folder opens it; ⬆️ Up goes back to the one above and 🔧 This folder opens its actions. Long lists are paginated.
@@ -180,6 +197,8 @@ The bot only saves and moves inside mounted volumes: a folder outside one would 
 
 <details>
 <summary>✏️ Smart renaming</summary>
+
+![Renaming a film with the suggestion, and a whole series](assets/rename-en.png)
 
 When you tap ✏️ Rename, the bot suggests a clean name:
 
@@ -209,6 +228,8 @@ It is the same engine as [Torrent-Controller-Bot](https://github.com/dgongut/tor
 
 <details>
 <summary>🧭 Series folder</summary>
+
+![An episode offered to go with the others, and another sent straight there](assets/series-en.png)
 
 When an episode or a season pack arrives, the bot looks in your folders for others of the same series. It compares the title ignoring case, accents and punctuation (`Chicago.Fire.S14E04`, `14x03 - Chicago Fire.mkv` and `chicago fire s14e02` are the same), and when both names carry a year it has to match. It never matches partially: `Chicago Fire` and `Chicago Med` are different shows.
 
@@ -348,6 +369,8 @@ dropbot/
     │   ├── limiter.py
     │   ├── mounts.py
     │   └── telegram_helpers.py
+    ├── dev
+    │   └── readme_images.sh       # draws the images of this README again
     ├── tests                      # pytest; see below
     └── locale
         ├── en.json

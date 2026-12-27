@@ -105,7 +105,7 @@ logger = log_module.setup_logger(
 
 from logger import debug, info, warning, error
 
-VERSION = "4.2.1"
+VERSION = "4.2.2"
 
 warnings.filterwarnings('ignore', message='Using async sessions support is an experimental feature')
 

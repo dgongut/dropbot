@@ -2,7 +2,7 @@
 FROM ubuntu:26.04
 
 # Build arguments
-ARG VERSION=4.2.1
+ARG VERSION=4.2.2
 ARG POT_PROVIDER_VERSION=2.0.2
 # El commit de ese tag, que es lo que se descarga: un tag se puede mover a otro
 # código y un commit no. Al subir de versión hay que cambiar los dos
@@ -80,6 +80,8 @@ RUN apt-get update && \
     wget -q https://github.com/dgongut/dropbot/archive/refs/tags/v${VERSION}.zip -O /tmp/dropbot.zip && \
     unzip -q /tmp/dropbot.zip -d /tmp && \
     mv /tmp/dropbot-${VERSION}/src /tmp/dropbot-${VERSION}/LICENSE /app/ && \
+    # El arranque de siempre (ver ENTRYPOINT)
+    ln -s src/dropbot.py /app/dropbot.py && \
     # Mover archivo de configuración de yt-dlp para habilitar EJS
     # Esto permite que yt-dlp descargue automáticamente los scripts EJS necesarios para YouTube
     mv /tmp/dropbot-${VERSION}/yt-dlp.conf /etc/yt-dlp.conf && \
@@ -102,7 +104,11 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
 # como el ffmpeg que deja un yt-dlp cancelado, que si no quedarían como zombis.
 # Con -s los sigue recogiendo cuando Docker pone su propio init delante
 # (init: true o --init), y así no avisa en cada arranque de que no es el PID 1
-ENTRYPOINT ["/usr/bin/tini", "-s", "--", "python3", "src/dropbot.py"]
+# El arranque es /app/dropbot.py desde siempre y no puede cambiar: al actualizar
+# recreando el contenedor, sin su compose, se puede quedar la orden del antiguo.
+# La 4.2.1 lo movió a src/ y a algunos no les arrancaba; por los que sí llegaron
+# a ella, src/dropbot.py también tiene que valer
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "python3", "dropbot.py"]
 
 # Cuándo y de qué commit, pasados al construir:
 #   --build-arg BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ) --build-arg VCS_REF=$(git rev-parse HEAD)

@@ -70,6 +70,16 @@ jobs:
           echo "$output"
           echo "$output" | grep -q "TELEGRAM_TOKEN"
 
+      # Al actualizar recreando el contenedor, sin su compose, se puede quedar la
+      # orden de la versión anterior: valen la de siempre y la de la 4.2.1
+      - name: Arranca con las ordenes de las versiones anteriores
+        run: |
+          for script in dropbot.py src/dropbot.py; do
+            output=$(docker run --rm --entrypoint /usr/bin/tini dropbot:ci -s -- python3 "$script" 2>&1 || true)
+            echo "$output"
+            echo "$output" | grep -q "TELEGRAM_TOKEN"
+          done
+
       # Desde la 4.0.0 las variables antiguas solo siembran settings.json: una
       # invalida se ignora con un aviso, y el arranque sigue hasta el token
       - name: Un AUTO_SEND invalido se ignora sin abortar
@@ -85,8 +95,9 @@ jobs:
   # tag, así que la versión indicada tiene que existir como tag v<versión>.
   # Requiere los secrets DOCKERHUB_USERNAME y DOCKERHUB_TOKEN en el repo.
   publish:
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.version != ''
-    needs: [test]
+    # Sin la imagen comprobada no se publica. A mano, el job docker se salta
+    if: ${{ !failure() && !cancelled() && (startsWith(github.ref, 'refs/tags/v') || inputs.version != '') }}
+    needs: [test, docker]
     runs-on: ubuntu-latest
     steps:
       # A mano, con el Dockerfile de esa versión: el de otra puede no encontrar

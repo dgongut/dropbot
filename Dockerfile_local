@@ -79,6 +79,8 @@ RUN pip3 install --no-cache-dir --break-system-packages -r /tmp/requirements.txt
 
 # Copiar código fuente (lo último, para aprovechar la caché)
 COPY src src
+# El arranque de siempre (ver ENTRYPOINT en Dockerfile)
+RUN ln -s src/dropbot.py dropbot.py
 
 # Sin VOLUME /downloads, como en producción: un volumen anónimo ocultaría el
 # aviso de que /downloads no está montada
@@ -92,4 +94,4 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
 # como el ffmpeg que deja un yt-dlp cancelado, que si no quedarían como zombis.
 # Con -s los sigue recogiendo cuando Docker pone su propio init delante
 # (init: true o --init), y así no avisa en cada arranque de que no es el PID 1
-ENTRYPOINT ["/usr/bin/tini", "-s", "--", "python3", "src/dropbot.py"]
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "python3", "dropbot.py"]

@@ -28,10 +28,11 @@ import folders
 import settings
 from handlers import arrivals, files, home, manage, pages, picker
 from handlers import settings as settings_screens
-from state import register_manage_action
+from state import pickers, register_manage_action
 
 MB, GB = 1024 ** 2, 1024 ** 3
 SERIES = "/media/series/Pioneer One"
+MOVIES = "/media/movies"
 PACK = "/downloads/Pioneer.One.2010.COMPLETE.720p.WEB-DL"
 ON_DISK = {
     "/video/Big Buck Bunny (2008) - 1080p.mkv": 0.9 * GB,
@@ -42,6 +43,9 @@ ON_DISK = {
     "/audio/Pioneer One - Main Theme.mp3": 6 * MB,
     "/video/Blender/Cosmos Laundromat (2015) - 2160p.mkv": 2.9 * GB,
     "/video/Blender/Elephants Dream (2006) - 1080p.mkv": 0.8 * GB,
+    f"{MOVIES}/F. W. Murnau/Faust (1926) - 1080p.mkv": 8.1 * GB,
+    f"{MOVIES}/F. W. Murnau/Sunrise (1927) - 1080p.mkv": 7.8 * GB,
+    f"{MOVIES}/Fritz Lang/Metropolis (1927) - 1080p.mkv": 9.6 * GB,
     **{f"{SERIES}/1x0{number} - Pioneer One - 720p.mkv": 640 * MB for number in range(1, 6)},
 }
 # Una serie sin ordenar, para la pantalla que la renombra entera
@@ -154,7 +158,11 @@ async def screens(language):
     found["find"] = await last(files.send_find(event(), "pioneer", None))
     film = register_manage_action("/video/Nosferatu (1922) - 1080p.mkv")
     found["file"] = await last(manage.show_file_actions(event(), film))
-    found["move"] = await last(files.start_move(event(), film))
+    await files.start_move(event(), film)
+    # Con una carpeta abierta, que es donde se ve cómo se va de una a otra
+    picker_id = next(reversed(pickers))
+    pickers[picker_id]["current"] = MOVIES
+    found["move"] = await last(picker.show(event(), picker_id))
     found["rename"] = await last(manage.show_file_actions(event(), register_manage_action("/video/Sintel.2010.1080p.BluRay.x264.mkv")))
     for path, size in IN_PACK.items():
         put(path, size)

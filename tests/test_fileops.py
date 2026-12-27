@@ -412,7 +412,7 @@ class TestVarios:
     def test_lo_de_dentro_de_otro_no_va_aparte(self):
         paths = ["/d/Serie", "/d/Serie/01.mkv", "/d/Serie/T1/02.mkv", "/d/Serie 2", "/d/otra/Serie.mkv"]
 
-        assert fileops.outermost(paths) == ["/d/Serie", "/d/Serie 2", "/d/otra/Serie.mkv"]
+        assert folders.outermost(paths) == ["/d/Serie", "/d/Serie 2", "/d/otra/Serie.mkv"]
 
     def test_eliminar_un_enlace_a_una_carpeta_no_toca_lo_que_hay_al_otro_lado(self, library):
         """Daba un error, «Cannot call rmtree on a symbolic link»."""

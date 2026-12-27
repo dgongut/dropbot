@@ -42,8 +42,7 @@ def top_folders():
     favoritas, sin las que ya están dentro de otra. A esas se llega entrando:
     juntas, lo de dentro salía mezclado con la carpeta que lo lleva."""
     found = [path for path in dict.fromkeys(folders.roots() + folders.favorites()) if os.path.isdir(path)]
-    return [path for path in found
-            if not any(path != other and path.startswith(other.rstrip("/") + "/") for other in found)]
+    return folders.outermost(found)
 
 
 def folder_data(path, page=None):

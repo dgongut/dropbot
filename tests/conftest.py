@@ -127,6 +127,7 @@ import folders  # noqa: E402
 # Lo mismo para las carpetas que valen como destino (ver folders.py): que una
 # ruta esté dentro de un volumen lo dicen los tests y no dónde esté /tmp
 folders.is_mounted = _mounted
+folders.mount_points = lambda: sorted(MOUNTED)
 
 
 def pytest_sessionfinish(session, exitstatus):

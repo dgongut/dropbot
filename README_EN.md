@@ -171,7 +171,7 @@ Everything goes to `/downloads` unless you mount a type's folder: then it goes t
       - /path/to/download/audio:/audio
 ```
 
-In `/settings` → **📁 Folders** you see where each type is going and you can change it: tap a type and choose one of your folders with one tap, look for it in their subfolders, create a new one or type the path. Any folder inside a mounted volume is accepted (a subfolder of `/downloads`, another volume such as `/media/movies`...); outside one it is not, because it would be lost when the container is updated. It applies at once, and ↩️ puts it back to the default. If you ever remove from the compose the volume of a chosen folder, the bot says so in the log and goes back to the default one.
+In `/settings` → **📁 Folders** you see where each type is going and you can change it: tap a type and find the folder the same way as when moving a file, create a new one or type the path. Any folder inside a mounted volume is accepted (a subfolder of `/downloads`, another volume such as `/media/movies`...); outside one it is not, because it would be lost when the container is updated. It applies at once, and ↩️ puts it back to the default. If you ever remove from the compose the volume of a chosen folder, the bot says so in the log and goes back to the default one.
 
 In `/manage` each folder opens like in a file browser: one that sits inside another (for example `/downloads/Videos`) shows up as a folder inside it, not mixed with the rest.
 
@@ -185,14 +185,14 @@ In `/manage` each folder opens like in a file browser: one that sits inside anot
 `/manage` is a browser for what is in your folders:
 
 - **Folders.** Tapping a folder opens it and tapping a file opens its card; the first row, `..`, goes to the folder above, ◀️ Back to where you came from and 🔧 This folder opens its card. Long lists are paginated, and tapping the number lets you type the page to go to.
-- **📦 Move.** A file or a whole folder to another folder. Your favourites (⭐) and the download folders (📂) are chosen with one tap; for any other, 🗂️ Browse the subfolders, where you can also create a new one, or 📝 Type a path. It never overwrites: if the destination already holds something with that name, nothing is moved and it tells you. Across disks it copies to a hidden item and only deletes the original once the copy is complete.
+- **📦 Move.** A file or a whole folder to another folder. You find it just like in the explorer: tapping one of your volumes (📂), with your favourites (⭐) first, opens it, `..` goes to the one above and ✅ Choose this folder moves it to the one you have open. You can also create one with ➕ New folder, or 📝 Type a path. It never overwrites: if the destination already holds something with that name, nothing is moved and it tells you. Across disks it copies to a hidden item and only deletes the original once the copy is complete.
 - **✏️ Rename.** When the bot recognises a movie or an episode, the card shows the name it suggests and 🪄 Use suggestion applies it (see *Smart renaming*); with ✍️ Type a name you give it any other. The subtitles of a video are renamed with it.
 - **🪄 Rename everything.** From the card of a folder, the folder and what it holds; with the folder open, 🪄 Rename everything here leaves its own name alone. Always with a preview before confirming.
 - **🧰 Actions on all.** On a whole list (a folder or a search): move, rename or delete them at once. It acts on what was shown when confirming, not on anything that arrives later.
 - **🔒 What the settings use.** The download and favourite folders, and the ones holding any of them, cannot be renamed, moved or deleted from here.
 - **`/find text`.** Searches by name in all your folders, ignoring case and accents, with the words in any order (`/find money heist` finds `Money.Heist`). In quotes, the exact phrase; anything starting with `/` is looked for in the path (`/find /video 1080p`).
 
-The bot only saves and moves inside mounted volumes: a folder outside one would be lost when the container is updated, so it is neither offered nor accepted when typed. To use another folder (for example `/media/series`), mount it in the docker-compose and add it to the favourites in `/settings` → **📁 Folders**: it will show up in the picker and can be opened from `/manage`.
+The bot only saves and moves inside mounted volumes: a folder outside one would be lost when the container is updated, so it is neither offered nor accepted when typed. To use another folder (for example `/media/series`), mount it in the docker-compose: it will show up when moving. To open it from `/manage` too, add it to the favourites in `/settings` → **📁 Folders**.
 
 </details>
 

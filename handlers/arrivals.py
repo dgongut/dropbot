@@ -170,7 +170,7 @@ async def _offer(event, arrangement):
         # Preguntar siempre: el selector, con la carpeta de la serie delante
         picker_id = picker.open_picker(
             "place", get_text("arrival_ask_title", item_label(path), os.path.dirname(path)), payload={"path": path},
-            suggested=arrangement.candidates, exclude=os.path.dirname(path),
+            suggested=arrangement.candidates, exclude=(os.path.dirname(path),),
             leave=get_text("arrival_button_stay"))
         await picker.send(event.chat_id, picker_id, topic)
         return

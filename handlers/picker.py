@@ -5,21 +5,24 @@ un tipo en /settings, añadir una favorita y elegir dónde se guarda una descarg
 recién llegada. Cada uno abre un selector con su propósito (`open_picker`) y
 registra qué hacer cuando se elige una carpeta o se vuelve atrás (`register`).
 
-Primero salen las carpetas conocidas: las de la serie si las hay (✨), las
-favoritas (⭐) y las de descarga (📂). Tocar una la elige, sin más pasos. Para
-las demás se puede escribir la ruta o ir buscándola por las subcarpetas, donde
-tocar una entra en ella y también se puede crear otra. Solo se llega a carpetas
-que valen como destino (ver `folders`): lo que no está dentro de un volumen ni
-se ofrece ni se acepta escrito a mano.
+Se busca como en /manage: una tabla con las carpetas, que se abren tocando su
+nombre, y «..» para ir a la de encima. Se empieza por los volúmenes montados,
+con las favoritas (⭐) delante, o dentro del único que haya, y la que se está
+viendo se elige con su botón. Las que propone el bot (✨, las de la serie) son
+botones aparte, que las eligen sin más pasos. También se puede crear una
+carpeta o escribir la ruta. Solo se llega a carpetas que valen como destino
+(ver `folders`): lo que no está dentro de un volumen ni se ofrece ni se acepta
+escrito a mano.
 
 Los botones llevan `pk:<id>:<operación>`; la ruta nunca viaja en el botón. Los
-que señalan una carpeta por su posición llevan también a qué pantalla
-pertenecen: en un doble toque, el segundo llega cuando ya se ve otra lista, y
-habría elegido lo que ahora hay en ese sitio.
+que dependen de lo que se está viendo llevan también a qué pantalla pertenecen:
+en un doble toque, el segundo llega cuando ya se ve otra carpeta, y habría
+elegido o abierto lo que ahora hay en ese sitio.
 """
 
 import asyncio
 import os
+import zlib
 
 from telethon import Button, events
 
@@ -29,7 +32,7 @@ from handlers import inputs, pages
 from logger import debug
 from state import claim, pickers, short_id, was_claimed
 from translations import PARSE_MODE, get_text
-from utils.buttons import ON, SUGGESTED, back, close, leave_row, parent_name, shorten, shorten_path
+from utils.buttons import ON, SUGGESTED, close, folder_row, leave_row, opened_row, parent_name, shorten_path
 from utils.telegram_helpers import check_admin_and_warn, remove_message, safe_answer, safe_edit, safe_send_message
 
 # Carpetas por pantalla
@@ -50,119 +53,120 @@ def register(purpose, on_choose, on_leave):
     _purposes[purpose] = (on_choose, on_leave)
 
 
-def open_picker(purpose, title, payload=None, suggested=(), exclude=None, hidden=(), leave=None):
+def open_picker(purpose, title, payload=None, suggested=(), hint=None, exclude=(), excluded_note=None, hidden=(),
+                leave=None):
     """Abre un selector y devuelve su id.
 
-    `title` es lo que se pregunta; `suggested`, las carpetas que van las
-    primeras (las de la serie); `exclude`, la carpeta donde ya está lo que se
-    mueve, que no se puede elegir; `hidden`, otras que no se ofrecen; y `leave`,
-    el texto del botón para no elegir ninguna, si no es «Volver».
+    `title` es lo que se pregunta; `suggested`, las carpetas que propone el bot
+    (las de la serie), y `hint`, lo que se dice de ellas; `exclude`, las que se
+    pueden abrir pero no elegir (donde ya está lo que se mueve), y
+    `excluded_note`, por qué; `hidden`, las que no se enseñan (lo que se mueve,
+    que no cabe dentro de sí mismo); y `leave`, el texto del botón para no
+    elegir ninguna, si no son «Volver» y «Cerrar».
     """
     picker_id = short_id("p")
     pickers[picker_id] = {
         "purpose": purpose,
         "title": title,
         "payload": payload or {},
-        "suggested": list(suggested),
-        "exclude": exclude,
-        "hidden": {*hidden, exclude},
+        "suggested": [path for path in suggested if path not in {*exclude, *hidden}],
+        "hint": hint,
+        "exclude": set(exclude),
+        "excluded_note": excluded_note or get_text("picker_already_here"),
+        "hidden": set(hidden),
         "leave": leave,
-        # Buscando por las subcarpetas, y en cuál se está (None: en la lista de
-        # las conocidas)
-        "browsing": False,
+        # La carpeta abierta (None: en la lista por la que se empieza), y la
+        # página por la que se dejó cada una
         "current": None,
-        "page": 0,
-        # Lo que se ve ahora, y cuántas veces ha cambiado
+        "pages": {},
+        # Lo que se ve ahora, y cómo se reconoce en los botones
         "entries": [],
-        "screen": 0,
+        "screen": "",
     }
     return picker_id
-
-
-def _known(picker):
-    """Las carpetas de la primera pantalla: [(ruta, icono)]."""
-    favorites = folders.favorites()
-    icons = {path: "✨" for path in picker["suggested"]}
-    for path in folders.known():
-        icons.setdefault(path, "⭐" if path in favorites else "📂")
-    return [(path, icon) for path, icon in icons.items() if path not in picker["hidden"]]
-
-
-def _build_choices(picker_id, picker):
-    """La primera pantalla: tocar una carpeta la elige."""
-    entries = _known(picker)
-    buttons = _entry_rows(picker_id, picker, entries, "c", _choice_label)
-    buttons.append([Button.inline(get_text("button_picker_browse"), data=f"pk:{picker_id}:b")])
-    buttons.append([Button.inline(get_text("button_picker_write"), data=f"pk:{picker_id}:n")])
-    if picker["leave"]:
-        buttons.append([Button.inline(picker["leave"], data=f"pk:{picker_id}:x")])
-    else:
-        buttons.append(leave_row(f"pk:{picker_id}:x"))
-    return picker["title"], buttons
-
-
-def _choice_label(path, icon):
-    label = f"{icon} {shorten_path(path)}"
-    # La de la temporada siguiente de una serie puede no existir aún
-    return label if icon != "✨" or os.path.isdir(path) else get_text("picker_new_folder", label)
-
-
-def _build_browser(picker_id, picker):
-    """Buscar por las subcarpetas: tocar una entra en ella."""
-    current = picker["current"]
-    if current is None:
-        lines = [get_text("picker_enter")]
-        entries = [(path, icon) for path, icon in _known({**picker, "suggested": [], "hidden": ()})]
-        buttons = _entry_rows(picker_id, picker, entries, "o", _choice_label)
-    else:
-        entries = [(path, "📁") for path in folders.subfolders(current)]
-        lines = [get_text("picker_current", md_code(current))]
-        here = current == picker["exclude"]
-        if here:
-            lines.append(get_text("picker_already_here"))
-        elif not os.path.isdir(current):
-            lines.append(get_text("picker_will_create"))
-        elif not entries:
-            lines.append(get_text("picker_no_subfolders"))
-        buttons = [] if here else [[Button.inline(get_text("button_picker_here"), data=f"pk:{picker_id}:ok", style=ON)]]
-        parent = _parent(current)
-        if parent:
-            buttons.append([Button.inline(f"📁 {parent_name(os.path.basename(parent))}", data=f"pk:{picker_id}:u")])
-        buttons += _entry_rows(picker_id, picker, entries, "o",
-                               lambda path, icon: f"{icon} {shorten(os.path.basename(path))}")
-        buttons.append([Button.inline(get_text("button_picker_new"), data=f"pk:{picker_id}:n")])
-    buttons.append([back(f"pk:{picker_id}:h"), close()])
-    return "\n\n".join([picker["title"], "\n".join(lines)]), buttons
-
-
-def _parent(path):
-    """La carpeta de encima, o None desde una conocida: por ahí se entró."""
-    return None if folders.is_root(path) else folders.parent_of(path)
-
-
-def _entry_rows(picker_id, picker, entries, operation, label):
-    """Las carpetas de la página que toca, cada una en su fila."""
-    shown, page, count = pages.page_of(entries, picker["page"], PAGE_SIZE)
-    picker["page"] = page
-    picker["entries"] = [path for path, _ in shown]
-    picker["screen"] += 1
-    rows = [[Button.inline(label(path, icon), data=f"pk:{picker_id}:{operation}:{index}:{picker['screen']}",
-                           style=SUGGESTED if icon == "✨" else None)]
-            for index, (path, icon) in enumerate(shown)]
-    return rows + ([pages.page_row(page, count, f"pk:{picker_id}:g")] if count > 1 else [])
 
 
 def build(picker_id):
     """El texto y los botones de la pantalla en la que está el selector. Lee el disco."""
     picker = pickers[picker_id]
-    return (_build_browser if picker["browsing"] else _build_choices)(picker_id, picker)
+    starts = folders.destinations()
+    if picker["current"] is None and len(starts) == 1:
+        # Una lista de una sola carpeta sería un paso de más
+        picker["current"] = starts[0]
+    current = picker["current"]
+    at_start = current is None or starts == [current]
+    entries, lines = _start_list(starts) if current is None else _opened(picker, current)
+    listing = _listing_rows(picker_id, picker, entries)
+
+    paragraphs = [picker["title"], "\n".join(lines)]
+    buttons = []
+    if at_start and picker["suggested"]:
+        if picker["hint"]:
+            paragraphs.insert(1, picker["hint"])
+        buttons += [[Button.inline(_suggestion_label(path), data=f"pk:{picker_id}:c:{index}", style=SUGGESTED)]
+                    for index, path in enumerate(picker["suggested"])]
+    if not at_start:
+        parent = folders.parent_of(current)
+        name = os.path.basename(parent) if parent else get_text("picker_all_folders")
+        buttons.append(opened_row("📁", parent_name(name), "", f"pk:{picker_id}:u:{picker['screen']}"))
+    buttons += listing
+    if current is not None and current not in picker["exclude"]:
+        buttons.append([Button.inline(get_text("button_picker_here"), data=f"pk:{picker_id}:ok:{picker['screen']}",
+                                      style=ON)])
+    write = Button.inline(get_text("button_picker_write"), data=f"pk:{picker_id}:w")
+    new = Button.inline(get_text("button_picker_new"), data=f"pk:{picker_id}:n")
+    buttons.append([write] if current is None else [new, write])
+    leave = f"pk:{picker_id}:x"
+    buttons.append([Button.inline(picker["leave"], data=leave)] if picker["leave"] else leave_row(leave))
+    return "\n\n".join(paragraphs), buttons
 
 
-async def show(event, picker_id, problem=None):
+def _start_list(starts):
+    """Por dónde se empieza: las carpetas, [(icono, nombre, ruta)], y lo que se dice."""
+    favorites = folders.favorites()
+    return ([("⭐" if path in favorites else "📂", shorten_path(path), path) for path in starts],
+            [get_text("picker_enter")])
+
+
+def _opened(picker, current):
+    """Lo mismo, de la carpeta abierta."""
+    entries = [("📁", os.path.basename(path), path) for path in folders.subfolders(current)
+               if path not in picker["hidden"]]
+    return entries, [get_text("picker_current", md_code(current)), *_notes(picker, current, entries)]
+
+
+def _listing_rows(picker_id, picker, entries):
+    """Las filas de la página que toca. Apunta lo que se ve, para los botones."""
+    current = picker["current"]
+    shown, page, count = pages.page_of(entries, picker["pages"].get(current, 0), PAGE_SIZE)
+    picker["pages"][current] = page
+    picker["entries"] = [path for _, _, path in shown]
+    # Sale de lo que se ve: la misma pantalla repintada sigue siendo la misma
+    picker["screen"] = f"{zlib.crc32(repr((current, picker['entries'])).encode()):x}"
+    rows = [folder_row(icon, name, folders.count_items(path), f"pk:{picker_id}:o:{picker['screen']}:{index}")
+            for index, (icon, name, path) in enumerate(shown)]
+    return rows + ([pages.page_row(page, count, f"pk:{picker_id}:g")] if count > 1 else [])
+
+
+def _notes(picker, current, entries):
+    """Lo que hay que saber de la carpeta abierta."""
+    if current in picker["exclude"]:
+        yield picker["excluded_note"]
+    if not os.path.isdir(current):
+        yield get_text("picker_will_create")
+    elif not entries:
+        yield get_text("picker_no_subfolders")
+
+
+def _suggestion_label(path):
+    label = f"✨ {shorten_path(path)}"
+    # La de la temporada siguiente de una serie puede no existir aún
+    return label if os.path.isdir(path) else get_text("picker_new_folder", label)
+
+
+async def show(event, picker_id):
     """Pinta el selector en el mensaje del botón."""
     text, buttons = await asyncio.to_thread(build, picker_id)
-    if problem:
-        text += f"\n\n{problem}"
     await safe_edit(event, text, buttons=buttons, parse_mode=PARSE_MODE)
 
 
@@ -203,41 +207,51 @@ async def _handle(event, picker_id, rest):
         await _purposes[picker["purpose"]][1](event, picker)
         return
 
-    if operation in ("ok", "c"):
-        chosen = picker["current"] if operation == "ok" else _entry(picker, arguments)
-        if chosen is None or chosen == picker["exclude"]:
-            await safe_answer(event)
-            return
+    chosen = _chosen(picker, operation, arguments)
+    if chosen:
         await _choose(event, picker_id, picker, chosen)
         return
 
     await safe_answer(event)
-    if operation == "n":
-        await _ask_folder(event, picker_id, picker)
+    if operation in ("n", "w"):
+        await _ask_folder(event, picker_id, picker, new=operation == "n" and picker["current"] is not None)
         return
-    if operation == "o":
-        target = _entry(picker, arguments)
-        # Pueden haberla borrado desde que se enseñó
-        if target and folders.is_allowed(target) and os.path.isdir(target):
-            picker.update(current=target, page=0)
-    elif operation == "b":
-        picker.update(browsing=True, current=None, page=0)
-    elif operation == "h":
-        # De una subcarpeta, a la lista de las conocidas; de ahí, a la primera
-        picker.update(browsing=picker["current"] is not None, current=None, page=0)
-    elif operation == "u":
-        picker.update(current=picker["current"] and _parent(picker["current"]), page=0)
-    elif operation == "g" and arguments and arguments[0].isdecimal():
-        picker["page"] = int(arguments[0])
+    if operation == "g":
+        picker["pages"][picker["current"]] = _number(arguments) or 0
+    elif operation == "u" and _is_shown(picker, arguments) and picker["current"]:
+        picker["current"] = folders.parent_of(picker["current"])
+    elif operation == "o" and _is_shown(picker, arguments):
+        target = _pointed(picker["entries"], arguments[1:])
+        # Pueden haberla cambiado por un enlace que sale del volumen
+        if target and folders.is_allowed(target):
+            picker["current"] = target
+    # También si el botón es de otra pantalla: se enseña en cuál se está
     await show(event, picker_id)
 
 
-def _entry(picker, arguments):
-    """La carpeta que señala un botón, o None si es de una pantalla anterior."""
-    if len(arguments) != 2 or not all(argument.isdecimal() for argument in arguments):
-        return None
-    index, screen = map(int, arguments)
-    return picker["entries"][index] if screen == picker["screen"] and index < len(picker["entries"]) else None
+def _is_shown(picker, arguments):
+    """Si un botón es de la pantalla que se está viendo, y no de una anterior."""
+    return arguments[:1] == [picker["screen"]]
+
+
+def _chosen(picker, operation, arguments):
+    """La carpeta que elige un botón, o None si no elige ninguna."""
+    if operation == "c":
+        return _pointed(picker["suggested"], arguments)
+    if operation == "ok" and _is_shown(picker, arguments) and picker["current"] not in picker["exclude"]:
+        return picker["current"]
+    return None
+
+
+def _number(arguments):
+    """El número que lleva un botón, o None."""
+    return int(arguments[0]) if arguments and arguments[0].isdecimal() else None
+
+
+def _pointed(paths, arguments):
+    """La ruta que señala un botón por su posición, o None."""
+    index = _number(arguments)
+    return paths[index] if index is not None and index < len(paths) else None
 
 
 async def _choose(event, picker_id, picker, path):
@@ -261,36 +275,34 @@ async def _choose(event, picker_id, picker, path):
 # Escribir la carpeta
 # ---------------------------------------------------------------------------
 
-async def _ask_folder(event, picker_id, picker, problem=None):
-    current = picker["current"]
-    asked = get_text("picker_write_path") if current is None else get_text("picker_write_name", current)
+async def _ask_folder(event, picker_id, picker, new, problem=None):
+    """Pide el nombre de una carpeta nueva dentro de la abierta, o una ruta."""
+    asked = get_text("picker_write_name", picker["current"]) if new else get_text("picker_write_path")
     text = "\n\n".join(filter(None, (picker["title"], asked, problem, inputs.hint(event))))
     await safe_edit(event, text, buttons=[[Button.inline(get_text("button_cancel"), data=f"pk:{picker_id}:s")]],
                     parse_mode=PARSE_MODE)
-    inputs.ask(event, "picker_new", picker_id=picker_id)
+    inputs.ask(event, "picker_new", picker_id=picker_id, new=new)
 
 
 async def handle_written_folder(event, text, pending, topic):
     """La ruta escrita se elige; el nombre de una carpeta nueva la crea, y se entra."""
-    picker_id, message = pending["data"]["picker_id"], pending["message"]
+    picker_id, new, message = pending["data"]["picker_id"], pending["data"]["new"], pending["message"]
     picker = pickers.get(picker_id)
     if picker is None:
         await safe_edit(message, get_text("picker_expired"), buttons=[[close()]], parse_mode=PARSE_MODE)
         return
-    current = picker["current"]
-    path = text if text.startswith("/") or current is None else os.path.join(current, text)
     try:
-        folder = await asyncio.to_thread(folders.check, path, True)
+        folder = await asyncio.to_thread(folders.check, os.path.join(picker["current"], text) if new else text, True)
     except folders.FolderError as e:
         # Se sigue esperando: lo normal es corregirla y volver a mandarla
-        await _ask_folder(message, picker_id, picker, get_text(f"folder_error_{e.code}"))
+        await _ask_folder(message, picker_id, picker, new, get_text(f"folder_error_{e.code}"))
         return
-    if current is None and folder != picker["exclude"]:
+    if not new and folder not in picker["exclude"]:
         claim(pickers, picker_id)
         debug(f"[PICKER] {picker['purpose']}: written {folder}")
         await _purposes[picker["purpose"]][0](message, picker, folder)
         return
-    picker.update(browsing=True, current=folder, page=0)
+    picker["current"] = folder
     await show(message, picker_id)
 
 

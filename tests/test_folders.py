@@ -209,6 +209,32 @@ class TestFavoritas:
         assert folders.known() == [series, library.video, library.base]
         assert folders.roots() == [library.base, library.video]
 
+    def test_los_volumenes_en_los_que_se_puede_guardar(self, library, volumes, config_dir):
+        """Docker monta también lo suyo, y ficheros sueltos: eso no son destinos."""
+        loose = os.path.join(library.outside, "docker.sock")
+        open(loose, "w").close()
+        volumes.update({"/", "/proc", "/etc/hosts", str(config_dir), loose, os.path.join(library.outside, "no está")})
+
+        assert folders.volumes() == sorted([library.media, library.video])
+
+    def test_se_empieza_por_las_favoritas_y_lo_de_mas_arriba(self, library, volumes):
+        series, inside = os.path.join(library.media, "Series"), os.path.join(library.base, "Fotos")
+        folders.add_favorite(series)
+        folders.set_kind_folder("photo", inside)
+        volumes.add(inside)
+
+        assert folders.destinations() == [series, library.base, library.video, library.media]
+        # Una favorita que además es un volumen sale una vez, entre las favoritas
+        folders.add_favorite(library.media)
+        assert folders.destinations() == [series, library.media, library.base, library.video]
+
+    def test_cuantas_cosas_lleva_una_carpeta(self, library):
+        for name in ("a", ".oculto"):
+            open(os.path.join(library.base, name), "w").close()
+
+        assert folders.count_items(library.base) == 1
+        assert folders.count_items(os.path.join(library.base, "no está")) is None
+
     def test_la_carpeta_conocida_que_contiene_a_otra(self, library):
         folders.add_favorite(os.path.join(library.base, "Series"))
 

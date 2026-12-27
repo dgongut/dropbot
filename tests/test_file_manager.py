@@ -11,6 +11,7 @@ import folders
 import settings
 from button_data import button_data
 from conftest import ButtonPress, TextMessage, buttons_of, shown_text
+from utils.buttons import OpenedRow
 
 CALLBACK_DATA_LIMIT = 64
 
@@ -61,6 +62,16 @@ def write(library, run_async):
     return do
 
 
+@pytest.fixture
+def choose(tap):
+    """Entra en esas carpetas del selector, una detrás de otra, y elige la última."""
+    def do(*names):
+        for name in names:
+            tap(name)
+        return tap("✅")
+    return do
+
+
 def _last(sent_messages):
     return sent_messages[-1][1]
 
@@ -92,25 +103,90 @@ class TestSelector:
         run_async(library.picker.show(ButtonPress(b"x:1"), picker_id))
         return picker_id
 
-    def test_ofrece_las_favoritas_y_las_de_descarga(self, library, run_async, sent_messages):
+    def _labels(self, sent_messages):
+        return [text for text, _ in buttons_of(sent_messages)]
+
+    def test_empieza_por_las_favoritas_y_los_volumenes(self, library, run_async, sent_messages):
+        """Todo lo montado, sea o no de descarga. Lo que está dentro de otra
+        carpeta solo sale aquí si es favorita: a lo demás se llega entrando."""
         folders.add_favorite(os.path.join(library.media, "Series"))
-        show = os.path.join(library.video, "Mad Men")
-        os.makedirs(show)
+        folders.set_kind_folder("photo", os.path.join(library.base, "Fotos"))
+        _touch(os.path.join(library.video, "peli.mkv"))
+        _touch(os.path.join(library.video, ".oculto"))
 
-        self._open(library, run_async, [], suggested=[show])
+        self._open(library, run_async, [])
 
-        labels = [text for text, _ in buttons_of(sent_messages)]
-        assert [label[0] for label in labels[:4]] == ["✨", "⭐", "📂", "📂"]
+        name = library.picker.shorten_path
+        assert self._labels(sent_messages) == [
+            f"⭐ {name(os.path.join(library.media, 'Series'))} · 0 elementos",
+            f"📂 {name(library.base)} · 1 elemento",
+            f"📂 {name(library.video)} · 1 elemento",
+            f"📂 {name(library.media)} · 1 elemento",
+            "📝 Escribir ruta", "◀️ Volver", "❌ Cerrar",
+        ]
+        assert library.picker.get_text("picker_enter") in _last(sent_messages)
         assert all(len(data) <= CALLBACK_DATA_LIMIT for _, data in buttons_of(sent_messages))
 
-    def test_tocar_una_conocida_la_elige(self, library, run_async, tap):
-        """Como en Torrent-Controller-Bot: antes había que entrar en ella y elegirla."""
+    def test_las_carpetas_van_en_una_tabla_como_en_manage(self, library, run_async):
+        os.makedirs(os.path.join(library.base, "Series"))
+        picker_id = library.picker.open_picker("test", "¿Dónde?")
+        _, start = library.picker.build(picker_id)
+        library.state.pickers[picker_id]["current"] = library.base
+        _, opened = library.picker.build(picker_id)
+
+        assert [isinstance(row, OpenedRow) for row in start] == [True, True, True, False, False]
+        # «..» y la subcarpeta; luego elegir, crear o escribir, y salir
+        assert [isinstance(row, OpenedRow) for row in opened] == [True, True, False, False, False]
+
+    def test_tocar_una_carpeta_entra_y_se_elige_con_su_boton(self, library, run_async, sent_messages, tap):
+        """Tocar la de descargas movía a su raíz, que rara vez es a donde se quiere."""
+        os.makedirs(os.path.join(library.video, "Cine"))
         chosen = []
         self._open(library, run_async, chosen)
 
-        tap(os.path.basename(library.video)[-10:])
+        tap("video")
+        assert chosen == [] and "📁 Cine · 0 elementos" in self._labels(sent_messages)
+        tap("Cine")
+        tap("✅")
 
-        assert chosen == [library.video] and library.state.pickers == {}
+        assert chosen == [os.path.join(library.video, "Cine")] and library.state.pickers == {}
+
+    def test_con_una_sola_carpeta_se_empieza_dentro(self, library, run_async, sent_messages, tap, volumes):
+        """Como /manage: una lista con una sola carpeta era un paso de más."""
+        volumes.clear()
+        folders.apply()
+        os.makedirs(os.path.join(library.base, "Series"))
+        chosen = []
+        self._open(library, run_async, chosen, suggested=[os.path.join(library.base, "Series", "Mad Men")])
+
+        assert f"`{library.base}`" in _last(sent_messages)
+        labels = self._labels(sent_messages)
+        assert labels[0].startswith("✨") and labels[1] == "📁 Series · 0 elementos"
+        assert not any(".." in label for label in labels), "encima no hay nada"
+        tap("📁 Series")
+        assert self._labels(sent_messages)[0] == "📁 .. (base)"
+        tap("..")
+        tap("◀️")
+
+        assert chosen == [None]
+
+    def test_lo_que_propone_el_bot_se_elige_de_un_toque_y_solo_sale_al_empezar(
+        self, library, run_async, sent_messages, tap
+    ):
+        show = os.path.join(library.video, "Mad Men")
+        os.makedirs(show)
+        chosen = []
+        self._open(library, run_async, chosen, suggested=[show, library.base], hint="Mira", exclude=[library.base])
+        assert "Mira" in _last(sent_messages)
+        assert sum(label.startswith("✨") for label in self._labels(sent_messages)) == 1, "en la otra ya está"
+
+        tap("/video ·")
+        assert "Mira" not in _last(sent_messages)
+        assert not any(label.startswith("✨") for label in self._labels(sent_messages))
+        tap("..")
+        tap("✨")
+
+        assert chosen == [show]
 
     def test_una_propuesta_que_aun_no_existe_lo_dice_y_se_crea_al_elegirla(self, library, run_async, tap):
         season = os.path.join(library.video, "Mad Men", "T2")
@@ -121,18 +197,21 @@ class TestSelector:
 
         assert chosen == [season] and os.path.isdir(season)
 
+    @pytest.mark.parametrize("button", ["✨", "✅"])
     def test_un_doble_toque_elige_una_vez_y_no_dice_nada_mas(
-        self, library, run_async, press, sent_messages, monkeypatch
+        self, library, run_async, press, tap, sent_messages, monkeypatch, button
     ):
+        chosen = []
+        self._open(library, run_async, chosen, suggested=[library.media])
+        if button == "✅":
+            tap("video")
         answers = []
 
         async def answer(event, *args, **kwargs):
             answers.append(args)
 
         monkeypatch.setattr(library.picker, "safe_answer", answer)
-        chosen = []
-        self._open(library, run_async, chosen)
-        data = buttons_of(sent_messages)[0][1]
+        data = next(data for text, data in buttons_of(sent_messages) if text.startswith(button))
 
         press(data)
         press(data)
@@ -140,84 +219,105 @@ class TestSelector:
         assert len(chosen) == 1
         assert answers == [(), ()], "el segundo toque no puede decir que ha caducado"
 
-    def test_se_busca_por_las_subcarpetas_y_se_elige(self, library, run_async, sent_messages, tap):
-        os.makedirs(os.path.join(library.base, "Series", "Mad Men"))
-        chosen = []
-        self._open(library, run_async, chosen)
-
-        tap("🗂️")
-        tap(os.path.basename(library.base)[-10:])
-        tap("Series")
+    def test_se_sube_carpeta_a_carpeta_hasta_la_lista(self, library, run_async, sent_messages, tap):
+        """También desde una favorita, que es un atajo a una de dentro."""
+        series = os.path.join(library.media, "Series")
+        os.makedirs(os.path.join(series, "Mad Men"))
+        folders.add_favorite(series)
+        self._open(library, run_async, [])
+        tap("⭐")
         tap("Mad Men")
-        tap("📁 ..")
-        assert f"`{os.path.join(library.base, 'Series')}`" in _last(sent_messages)
-        tap("✅")
 
-        assert chosen == [os.path.join(library.base, "Series")]
-        assert library.state.pickers == {}
+        shown = []
+        while any(".." in label for label in self._labels(sent_messages)):
+            shown.append(self._labels(sent_messages)[0])
+            tap("..")
 
-    def test_el_segundo_toque_no_entra_en_lo_que_ahora_hay_en_ese_sitio(
-        self, library, run_async, sent_messages, tap, press
-    ):
-        """Los botones señalan por posición: el segundo toque de un doble toque
-        llegaba con otra lista a la vista, y entraba (o elegía) otra carpeta."""
-        os.makedirs(os.path.join(library.base, "A", "dentro"))
-        picker_id = self._open(library, run_async, [])
-        tap("🗂️")
-        tap(os.path.basename(library.base)[-10:])
-        data = next(data for text, data in buttons_of(sent_messages) if text == "📁 A")
+        assert shown == ["📁 .. (Series)", "📁 .. (media)", "📁 .. (todas)"]
+        assert library.picker.get_text("picker_enter") in _last(sent_messages)
 
-        press(data)
-        press(data)
+    def test_al_subir_se_vuelve_a_la_pagina_en_la_que_se_estaba(self, library, run_async, sent_messages, tap):
+        for index in range(15):
+            os.makedirs(os.path.join(library.base, f"c{index:02d}"))
+        self._open(library, run_async, [])
+        tap("base")
+        tap("➡️")
+        tap("c12")
+        tap("..")
 
-        assert library.state.pickers[picker_id]["current"] == os.path.join(library.base, "A")
+        assert "2/2" in self._labels(sent_messages) and "📁 c12 · 0 elementos" in self._labels(sent_messages)
 
-    def test_volver_desanda_el_camino_y_al_final_sale(self, library, run_async, sent_messages, tap):
-        os.makedirs(os.path.join(library.base, "Series"))
+    def test_volver_deja_de_elegir_desde_cualquier_carpeta(self, library, run_async, tap):
+        """Como en /manage: a la de encima se va por «..»."""
         chosen = []
         self._open(library, run_async, chosen)
-        tap("🗂️")
-        tap(os.path.basename(library.base)[-10:])
-        # Desde una conocida no se sube: es por donde se entró
-        assert not any(".." in text for text, _ in buttons_of(sent_messages))
-
-        tap("◀️")
-        assert library.picker.get_text("picker_enter") in _last(sent_messages)
-        tap("◀️")
-        assert _last(sent_messages) == "¿Dónde?"
+        tap("video")
         tap("◀️")
 
         assert chosen == [None] and library.state.pickers == {}
 
-    def test_no_deja_elegir_la_carpeta_donde_ya_esta(self, library, run_async, sent_messages, tap, press):
+    def test_un_toque_de_otra_pantalla_no_entra_ni_elige(self, library, run_async, sent_messages, tap, press):
+        """Los botones señalan por posición: el segundo toque de un doble toque
+        llegaba con otra lista a la vista, y entraba (o elegía) otra carpeta."""
+        os.makedirs(os.path.join(library.base, "A", "dentro"))
         chosen = []
-        picker_id = self._open(library, run_async, chosen, exclude=library.base)
-        assert not any(library.base[-20:] in text for text, _ in buttons_of(sent_messages))
+        picker_id = self._open(library, run_async, chosen)
+        tap("base")
+        found = {text[0]: data for text, data in buttons_of(sent_messages) if text.startswith(("📁 A", "✅"))}
 
-        tap("🗂️")
-        tap(os.path.basename(library.base)[-10:])
+        press(found["📁"])
+        press(found["📁"])
+        press(found["✅"])
 
-        assert not any("✅" in text for text, _ in buttons_of(sent_messages))
-        press(f"pk:{picker_id}:ok".encode())
+        assert library.state.pickers[picker_id]["current"] == os.path.join(library.base, "A")
+        assert chosen == [], "elegía la de ahora, y no la que se tocó"
+
+    def test_no_deja_elegir_la_carpeta_donde_ya_esta_pero_si_entrar(
+        self, library, run_async, sent_messages, tap, press
+    ):
+        os.makedirs(os.path.join(library.base, "Series"))
+        chosen = []
+        picker_id = self._open(library, run_async, chosen, exclude=[library.base])
+        tap("base")
+
+        assert library.picker.get_text("picker_already_here") in _last(sent_messages)
+        assert not any("✅" in label for label in self._labels(sent_messages))
+        press(f"pk:{picker_id}:ok:{library.state.pickers[picker_id]['screen']}".encode())
         assert chosen == []
+        tap("Series")
+        tap("✅")
+        assert chosen == [os.path.join(library.base, "Series")]
 
-    def test_crear_una_carpeta_escribiendo_su_nombre(self, library, run_async, sent_messages, tap, write):
-        folders.add_favorite(library.media)
+    def test_una_carpeta_borrada_mientras_tanto_se_crea_al_elegirla(self, library, run_async, sent_messages, tap):
+        folder = os.path.join(library.base, "Series")
+        os.makedirs(folder)
         chosen = []
         self._open(library, run_async, chosen)
-        tap("🗂️")
-        tap(os.path.basename(library.media)[-10:])
+        tap("base")
+        os.rmdir(folder)
+        tap("Series")
+
+        assert library.picker.get_text("picker_will_create") in _last(sent_messages)
+        tap("✅")
+        assert chosen == [folder] and os.path.isdir(folder)
+
+    def test_crear_una_carpeta_escribiendo_su_nombre(self, library, run_async, sent_messages, tap, write):
+        chosen = []
+        self._open(library, run_async, chosen)
+        tap("media")
         tap("➕")
 
         assert write("Series nuevas")
+        assert f"`{os.path.join(library.media, 'Series nuevas')}`" in _last(sent_messages)
         tap("✅")
 
         assert chosen == [os.path.join(library.media, "Series nuevas")]
         assert os.path.isdir(chosen[0])
 
-    def test_escribir_una_ruta_la_elige(self, library, run_async, tap, write):
+    def test_escribir_una_ruta_la_elige_desde_cualquier_carpeta(self, library, run_async, tap, write):
         chosen = []
         self._open(library, run_async, chosen)
+        tap("video")
         tap("📝")
 
         assert write(os.path.join(library.media, "Cine"))
@@ -243,6 +343,8 @@ class TestSelector:
     def test_cancelar_la_ruta_vuelve_al_selector(self, library, run_async, sent_messages, tap, write, how):
         chosen = []
         self._open(library, run_async, chosen)
+        tap("video")
+        before = _last(sent_messages)
         tap("📝")
 
         if how == "botón":
@@ -250,7 +352,7 @@ class TestSelector:
         else:
             assert write("cancelar")
 
-        assert _last(sent_messages) == "¿Dónde?" and chosen == []
+        assert _last(sent_messages) == before and chosen == []
         assert not write("/downloads"), "ya no se espera ninguna ruta"
 
     def test_un_selector_de_antes_de_reiniciar_no_hace_nada(self, library, press, sent_messages):
@@ -261,17 +363,16 @@ class TestSelector:
         for index in range(25):
             os.makedirs(os.path.join(library.base, f"c{index:02d}"))
         self._open(library, run_async, [])
-        tap("🗂️")
-        tap(os.path.basename(library.base)[-10:])
+        tap("base")
 
-        labels = [text for text, _ in buttons_of(sent_messages)]
-        assert "1/3" in labels and sum(1 for label in labels if label.startswith("📁")) == library.picker.PAGE_SIZE
+        labels = self._labels(sent_messages)
+        assert "1/3" in labels and sum(label.startswith("📁 c") for label in labels) == library.picker.PAGE_SIZE
         tap("➡️")
-        assert "📁 c10" in [text for text, _ in buttons_of(sent_messages)]
+        assert "📁 c10 · 0 elementos" in self._labels(sent_messages)
         # Y a cualquiera, escribiendo su número
         tap("2/3")
         assert write("3")
-        assert "📁 c20" in [text for text, _ in buttons_of(sent_messages)]
+        assert "📁 c20 · 0 elementos" in self._labels(sent_messages)
 
 
 class TestTextoPedido:
@@ -445,12 +546,12 @@ class TestCarpetasEnManage:
 
 
 class TestMoverDesdeManage:
-    def test_elegir_carpeta_y_mover(self, library, press, tap, sent_messages):
+    def test_elegir_carpeta_y_mover(self, library, press, choose, sent_messages):
         target = _touch(os.path.join(library.base, "peli.mkv"))
         file_id = _register(library, target)
 
         press(b"fm:mv:" + file_id)
-        tap(os.path.basename(library.video)[-10:])
+        choose("video")
 
         moved = os.path.join(library.video, "peli.mkv")
         assert os.path.isfile(moved) and not os.path.exists(target)
@@ -468,12 +569,21 @@ class TestMoverDesdeManage:
         assert os.path.exists(target)
         assert any(data.startswith(b"rename:") for _, data in buttons_of(sent_messages))
 
-    def test_si_ya_hay_uno_igual_no_lo_pisa_y_lo_dice(self, library, press, tap, sent_messages):
+    def test_una_carpeta_no_se_ofrece_como_destino_de_si_misma(self, library, press, tap, sent_messages):
+        moving = os.path.join(library.base, "Serie")
+        for name in ("Serie", "Otra"):
+            os.makedirs(os.path.join(library.base, name))
+        press(b"fm:mv:" + _register(library, moving))
+        tap("base")
+
+        assert [text for text, _ in buttons_of(sent_messages)][:2] == ["📁 .. (todas)", "📁 Otra · 0 elementos"]
+
+    def test_si_ya_hay_uno_igual_no_lo_pisa_y_lo_dice(self, library, press, choose, sent_messages):
         target = _touch(os.path.join(library.base, "peli.mkv"), size=1)
         _touch(os.path.join(library.video, "peli.mkv"), size=9)
         press(b"fm:mv:" + _register(library, target))
 
-        tap(os.path.basename(library.video)[-10:])
+        choose("video")
 
         assert library.files.get_text("move_error_exists", "peli.mkv") in _last(sent_messages)
         assert os.path.getsize(os.path.join(library.video, "peli.mkv")) == 9 and os.path.exists(target)
@@ -601,14 +711,14 @@ class TestAccionesConTodos:
             _touch(os.path.join(path, name), size=10)
         return path
 
-    def test_moverlos_todos(self, library, folder, press, tap, sent_messages):
+    def test_moverlos_todos(self, library, folder, press, tap, choose, sent_messages):
         ref = _register(library, folder)
         _touch(os.path.join(library.video, "b.mkv"), size=99)
 
         press(b"fm:ma:" + ref)
         assert library.files.get_text("mass_title", f"📂 `{folder}`", 3) in _last(sent_messages)
         tap("📦")
-        tap(os.path.basename(library.video)[-10:])
+        choose("video")
 
         assert sorted(os.listdir(library.video)) == ["Sub", "a.mkv", "b.mkv"]
         assert os.listdir(folder) == ["b.mkv"], "el que chocaba se queda donde estaba"
@@ -706,11 +816,11 @@ class TestAccionesConTodos:
         press(next(data for text, data in buttons_of(sent_messages, -2) if confirmed in text)
               if any(confirmed in text for text, _ in buttons_of(sent_messages, -2)) else confirm, message_id=2)
 
-    def test_mover_todos_lleva_lo_que_se_conto_al_abrirlo(self, library, folder, press, tap):
+    def test_mover_todos_lleva_lo_que_se_conto_al_abrirlo(self, library, folder, press, choose):
         press(b"fm:mm:" + _register(library, folder))
         late = _touch(os.path.join(folder, "llega_despues.mkv"))
 
-        tap(os.path.basename(library.video)[-10:])
+        choose("video")
 
         assert os.listdir(folder) == ["llega_despues.mkv"] and os.path.exists(late)
 
@@ -778,6 +888,7 @@ class TestDejarDeEsperarUnTexto:
         tap("1/2")
         tap("❌")
         tap("⭐")
+        tap("✅")
 
         assert not os.path.exists(target) and not write("gracias")
 
@@ -928,9 +1039,9 @@ class TestAccionesConUnaBusqueda:
     def test_la_carpeta_cuenta_una_vez(self, library, found, sent_messages):
         assert library.files.get_text("mass_title", "🔍 `pioneer`", 2) in _last(sent_messages)
 
-    def test_mover_no_da_por_perdido_lo_que_iba_dentro(self, library, found, tap, sent_messages):
+    def test_mover_no_da_por_perdido_lo_que_iba_dentro(self, library, found, tap, choose, sent_messages):
         tap("📦")
-        tap(os.path.basename(library.video)[-10:])
+        choose("video")
 
         assert sorted(os.listdir(library.video)) == ["Pioneer.One.S01", "pioneer.txt"]
         assert _last(sent_messages) == library.files.get_text("mass_move_done", 2, library.video)
@@ -1120,7 +1231,7 @@ class TestDescargaRecienLlegada:
 
         assert sent_messages == []
 
-    def test_preguntar_la_carpeta_de_cada_descarga(self, library, run_async, sent_messages, tap):
+    def test_preguntar_la_carpeta_de_cada_descarga(self, library, run_async, sent_messages, choose):
         folders.add_favorite(library.media)
         settings.put("folders.ask", True)
         path = _touch(os.path.join(library.base, "documento.pdf"))
@@ -1128,7 +1239,7 @@ class TestDescargaRecienLlegada:
         self._arrive(library, run_async, path)
         assert "documento.pdf" in _last(sent_messages) and f"`{library.base}`" in _last(sent_messages)
         assert library.arrivals.get_text("arrival_button_stay") in [text for text, _ in buttons_of(sent_messages)]
-        tap(os.path.basename(library.media)[-10:])
+        choose("media")
 
         assert os.path.isfile(os.path.join(library.media, "documento.pdf")) and not os.path.exists(path)
 
@@ -1164,17 +1275,13 @@ class TestDescargaRecienLlegada:
 
 
 class TestAjustes:
-    def test_elegir_la_carpeta_de_un_tipo(self, library, press, tap, sent_messages):
-        folders.add_favorite(library.media)
+    def test_elegir_la_carpeta_de_un_tipo(self, library, press, tap, choose, sent_messages):
         os.makedirs(os.path.join(library.media, "Musica"))
 
         press(b"cfg:folders")
         tap(library.settings.get_text("settings_folder_audio"))
         tap("📂")
-        tap("🗂️")
-        tap(os.path.basename(library.media)[-10:])
-        tap("Musica")
-        tap("✅")
+        choose("media", "Musica")
 
         chosen = os.path.join(library.media, "Musica")
         assert config.DOWNLOAD_PATHS["audio"] == chosen
@@ -1192,16 +1299,16 @@ class TestAjustes:
         assert f"📂 {library.settings.get_text('settings_folder_photo')}" in text
         assert all(len(data) <= CALLBACK_DATA_LIMIT for _, data in buttons_of([("", "", {"buttons": buttons})]))
 
-    def test_favoritas_anadir_y_quitar(self, library, press, tap, write, sent_messages):
+    def test_favoritas_anadir_y_quitar(self, library, press, tap, choose, sent_messages):
         press(b"cfg:fav")
         tap("➕")
-        # Otro volumen no sale entre las conocidas: se escribe su ruta
-        tap("📝")
-        assert write(library.media)
+        choose("media")
         assert folders.favorites() == [library.media]
-        # Una que ya lo es no se vuelve a ofrecer
+        # Una que ya lo es se puede abrir, para añadir una de dentro, pero no elegir
         tap("➕")
-        assert not any(text.startswith("⭐") for text, _ in buttons_of(sent_messages))
+        tap("⭐")
+        assert library.settings.get_text("settings_fav_already") in _last(sent_messages)
+        assert not any(text.startswith("✅") for text, _ in buttons_of(sent_messages))
         tap("◀️")
 
         tap("🗑")

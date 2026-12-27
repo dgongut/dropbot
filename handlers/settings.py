@@ -516,7 +516,8 @@ async def handle_settings_callback(event):
     if action == "favadd":
         await safe_answer(event)
         await picker.show(event, picker.open_picker("favorite", get_text("settings_fav_add_title"),
-                                                    hidden=folders.favorites()))
+                                                    exclude=folders.favorites(),
+                                                    excluded_note=get_text("settings_fav_already")))
         return
 
     if action == "favdel" and len(parts) == 2:

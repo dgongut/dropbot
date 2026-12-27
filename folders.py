@@ -26,8 +26,9 @@ from basic import MAX_FILENAME_BYTES, has_invisible_chars
 from logger import debug, warning
 from utils import mounts
 
-# Sustituible en los tests, que deciden qué está montado (ver conftest)
+# Sustituibles en los tests, que deciden qué está montado (ver conftest)
 is_mounted = mounts.is_mounted
+mount_points = mounts.mount_points
 
 # Donde nunca se guarda nada aunque sea un volumen: lo del sistema y lo del bot
 SYSTEM_PREFIXES = ("/proc", "/sys", "/dev", "/run", "/etc", "/app", "/bin", "/sbin", "/lib", "/usr", "/boot")
@@ -47,6 +48,23 @@ class FolderError(Exception):
 def is_inside(path, parent):
     """Si `path` es `parent` o está dentro."""
     return path == parent or path.startswith(parent.rstrip("/") + "/")
+
+
+def outermost(paths):
+    """Esas rutas, sin las que están dentro de otra de ellas.
+
+    Una búsqueda encuentra a la vez una carpeta y lo que lleva dentro. Al
+    actuar sobre todo, lo de dentro va ya con su carpeta: por separado, tras
+    mover o eliminar la carpeta ya no estaba, y contaba como un fallo.
+    """
+    kept = set()
+    for path in sorted(paths, key=len):
+        parent = os.path.dirname(path)
+        while parent not in kept and parent != os.path.dirname(parent):
+            parent = os.path.dirname(parent)
+        if parent not in kept:
+            kept.add(path)
+    return [path for path in paths if path in kept]
 
 
 def normalize(path):
@@ -221,8 +239,19 @@ def remove_favorite(path):
         settings.put("folders.favorites", stored)
 
 
+def volumes():
+    """Las carpetas montadas en las que se puede guardar, sean o no de descarga."""
+    return sorted({path for path in mount_points() if is_allowed(path) and os.path.isdir(path)})
+
+
+def destinations():
+    """Por dónde se empieza al elegir carpeta: las favoritas, y cada volumen o
+    carpeta de descarga que no está dentro de otra. A las demás se llega entrando."""
+    return list(dict.fromkeys(favorites() + outermost(dict.fromkeys(roots() + volumes()))))
+
+
 def known():
-    """Lo que se ofrece al elegir carpeta: favoritas primero, luego las de descarga."""
+    """Las carpetas que usan los ajustes: las favoritas y las de descarga."""
     found = []
     for path in favorites() + roots():
         if path not in found:
@@ -238,10 +267,6 @@ def root_of(path):
         if is_inside(path, root) and (best is None or len(root) > len(best)):
             best = root
     return best
-
-
-def is_root(path):
-    return path in known()
 
 
 def is_protected(path, roots=None):
@@ -268,6 +293,14 @@ def subfolders(path):
     except OSError as e:
         warning(f"[FOLDERS] Cannot read {path}: {e}")
     return sorted(found, key=lambda item: os.path.basename(item).lower())
+
+
+def count_items(path):
+    """Cuántas cosas visibles hay en `path`, o None si no se puede leer."""
+    try:
+        return sum(not name.startswith(".") for name in os.listdir(path))
+    except OSError:
+        return None
 
 
 def parent_of(path):

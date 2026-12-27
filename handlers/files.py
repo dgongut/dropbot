@@ -46,7 +46,9 @@ from state import (
 )
 from translations import PARSE_MODE, get_text
 from utils import rich_text
-from utils.buttons import DELETE, ON, SUGGESTED, leave_row, opened_row, parent_name, shorten, shorten_path
+from utils.buttons import (
+    DELETE, ON, SUGGESTED, folder_row, leave_row, opened_row, parent_name, shorten, shorten_path,
+)
 from utils.file_helpers import format_file_size, item_icon, short_size
 from utils.telegram_helpers import (
     check_admin_and_warn, outlive_handler, safe_answer, safe_edit, safe_send_message,
@@ -164,7 +166,7 @@ def _figures(infos, page, count):
     held = get_text("listing_figures", in_folders, len(infos) - in_folders)
     # Una búsqueda encuentra una carpeta y también lo que lleva: solo ocupa una vez
     sizes = {info["path"]: info["size"] for info in infos}
-    size = f"💾 {format_file_size(sum(sizes[path] for path in fileops.outermost(sizes)))}"
+    size = f"💾 {format_file_size(sum(sizes[path] for path in folders.outermost(sizes)))}"
     return f"{held}\n{size} · {get_text('listing_page', page + 1, count)}" if count > 1 else f"{held} · {size}"
 
 
@@ -306,9 +308,9 @@ async def _explorer_screen(event):
     if len(tops) == 1:
         text, buttons, _ = await _folder_screen(event, tops[0], 0)
         return text, buttons, tops[0]
-    counts = await asyncio.to_thread(lambda: [_visible_count(path) for path in tops])
+    counts = await asyncio.to_thread(lambda: [folders.count_items(path) for path in tops])
     favorites = folders.favorites()
-    buttons = [opened_row("⭐" if path in favorites else "📂", shorten_path(path), count, trail.folder_data(path))
+    buttons = [folder_row("⭐" if path in favorites else "📂", shorten_path(path), count, trail.folder_data(path))
                for path, count in zip(tops, counts)]
     return get_text("manage_select_folder"), buttons + [exit_row()], None
 
@@ -317,13 +319,6 @@ def _enter_explorer(event, folder, message_id=None):
     trail.start(event, MANAGE_ROOT, message_id)
     if folder:
         trail.enter(event, folder, 0, message_id)
-
-
-def _visible_count(path):
-    try:
-        return get_text("listing_count", sum(not name.startswith(".") for name in os.listdir(path)))
-    except OSError:
-        return "-"
 
 
 # ---------------------------------------------------------------------------
@@ -346,10 +341,8 @@ async def start_move(event, file_id):
     suggested = await asyncio.to_thread(fileops.series_folders, path) if settings.series_suggest() else []
     folder = os.path.dirname(path)
     title = get_text("move_title", manage.item_label(path), folder)
-    if suggested:
-        title += f"\n\n{get_text('move_series_hint')}"
-    await picker.show(event, picker.open_picker("move", title, payload={"file_id": file_id},
-                                                suggested=suggested, exclude=folder))
+    await picker.show(event, picker.open_picker("move", title, payload={"file_id": file_id}, suggested=suggested,
+                                                hint=get_text("move_series_hint"), exclude=(folder,), hidden=(path,)))
 
 
 async def _move_left(event, chosen):
@@ -456,7 +449,7 @@ def _actionable_items(listing):
     known = folders.known()
     found = listing.paths()
     items = [path for path in found if not folders.is_protected(path, known)]
-    return fileops.outermost(items), len(found) - len(items)
+    return folders.outermost(items), len(found) - len(items)
 
 
 def _listing(ref):
@@ -539,7 +532,7 @@ async def mass_move(event, ref):
     stats.count("btn_manage_mass_move")
     title = get_text("mass_move_title", listing.label(), len(items))
     await picker.show(event, picker.open_picker("massmove", title, payload={"ref": ref, "items": items},
-                                                exclude=listing.path))
+                                                exclude=(listing.path,), hidden=items))
 
 
 async def _mass_move_left(event, chosen):

@@ -204,23 +204,6 @@ def delete_item(path):
         os.remove(path)
 
 
-def outermost(paths):
-    """Esas rutas, sin las que están dentro de otra de ellas.
-
-    Una búsqueda encuentra a la vez una carpeta y lo que lleva dentro. Al
-    actuar sobre todo, lo de dentro va ya con su carpeta: por separado, tras
-    mover o eliminar la carpeta ya no estaba, y contaba como un fallo.
-    """
-    kept = set()
-    for path in sorted(paths, key=len):
-        parent = os.path.dirname(path)
-        while parent not in kept and parent != os.path.dirname(parent):
-            parent = os.path.dirname(parent)
-        if parent not in kept:
-            kept.add(path)
-    return [path for path in paths if path in kept]
-
-
 # ---------------------------------------------------------------------------
 # Sugerir un nombre
 # ---------------------------------------------------------------------------

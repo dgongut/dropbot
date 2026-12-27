@@ -38,6 +38,14 @@ class TestVolumenes:
         assert mounts.is_mounted("/audio") is False
         assert mounts.is_mounted("/vid") is False
 
+    def test_los_puntos_de_montaje_con_sus_espacios(self, monkeypatch, tmp_path):
+        fake_mounts = tmp_path / "mounts"
+        fake_mounts.write_text("overlay / overlay rw 0 0\n/dev/sda1 /mis\\040series ext4 rw 0 0\nbroken\n")
+        monkeypatch.setattr(mounts, "open", lambda path, *a, **k: open(fake_mounts, *a, **k), raising=False)
+
+        assert mounts.mount_points() == ["/", "/mis series"]
+        assert mounts.is_mounted("/mis series") is True
+
     def test_sin_proc_mounts_no_esta_montado(self, monkeypatch):
         def no_proc(*args, **kwargs):
             raise OSError("no hay /proc")
@@ -45,6 +53,7 @@ class TestVolumenes:
         monkeypatch.setattr(mounts.os.path, "ismount", lambda path: False)
         monkeypatch.setattr(mounts, "open", no_proc, raising=False)
         assert mounts.is_mounted("/video") is False
+        assert mounts.mount_points() == []
 
     def test_montar_un_padre_tambien_persiste(self):
         mounted = {"/data"}

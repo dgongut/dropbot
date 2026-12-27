@@ -9,6 +9,18 @@ de preguntarlo con una variable:
 """
 
 import os
+import re
+
+
+def mount_points():
+    """Los puntos de montaje que hay, o ninguno donde no se puede saber."""
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8", errors="surrogateescape") as mounts:
+            lines = [line.split() for line in mounts]
+    except OSError:
+        return []
+    # Los espacios y alguno más van en octal: /mis\040series
+    return [re.sub(r"\\([0-7]{3})", lambda code: chr(int(code[1], 8)), fields[1]) for fields in lines if len(fields) > 1]
 
 
 def is_mounted(path):
@@ -24,15 +36,7 @@ def is_mounted(path):
             return True
     except OSError:
         pass
-    try:
-        with open("/proc/mounts", "r", encoding="utf-8") as mounts:
-            for line in mounts:
-                fields = line.split()
-                if len(fields) > 1 and fields[1] == path:
-                    return True
-    except OSError:
-        pass
-    return False
+    return path in mount_points()
 
 
 def is_persisted(path, mounted=is_mounted):

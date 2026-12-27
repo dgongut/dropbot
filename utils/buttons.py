@@ -121,6 +121,11 @@ def opened_row(icon, name, figure, data, note=""):
     return OpenedRow(icon, name, figure, data, note)
 
 
+def folder_row(icon, name, count, data):
+    """La fila de una carpeta de la que se dice cuántas cosas lleva (None: no se sabe)."""
+    return opened_row(icon, name, "-" if count is None else get_text("listing_count", count), data)
+
+
 # ---------------------------------------------------------------------------
 # Enseñarlos dentro del mensaje
 # ---------------------------------------------------------------------------

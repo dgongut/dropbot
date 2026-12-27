@@ -346,50 +346,51 @@ dropbot/
     ├── Dockerfile_local
     ├── docker-compose.yaml
     ├── yt-dlp.conf
-    ├── dropbot.py
-    ├── config.py                  # environment variables and constants
-    ├── settings.py                # /settings values, validated
-    ├── store.py                   # settings.json in /config
-    ├── migration.py               # imports the 3.x variables
-    ├── stats.py                   # what is counted for the statistics
-    ├── state.py
-    ├── basic.py
-    ├── fileops.py                 # move, rename, delete and search on disk
-    ├── folders.py                 # which folders the bot can save in
-    ├── logger.py
-    ├── translations.py
-    ├── message_queue.py
-    ├── handlers
-    │   ├── arrivals.py            # what is done with a download that just arrived
-    │   ├── files.py               # the browser, the actions on all and /find
-    │   ├── home.py                # the /start menu
-    │   ├── inputs.py              # the texts the bot asks for
-    │   ├── manage.py              # the card of an item
-    │   ├── navigation.py
-    │   ├── pages.py               # lists with several pages
-    │   ├── picker.py              # the folder picker
-    │   ├── settings.py            # the /settings screens
-    │   └── trail.py               # where Back goes
-    ├── services
-    │   ├── donors_service.py
-    │   ├── extraction_service.py
-    │   └── video_service.py
-    ├── utils
-    │   ├── buttons.py             # the buttons, their colours and the rows of a list
-    │   ├── fast_telethon.py
-    │   ├── file_helpers.py
-    │   ├── limiter.py
-    │   ├── mounts.py
-    │   ├── rich_client.py         # sends the messages with their buttons inside
-    │   ├── rich_text.py           # from the Markdown of the texts to Telegram's HTML
-    │   ├── telegram_helpers.py
-    │   └── unfinished.py          # what to clean after stopping halfway
+    ├── src                        # the code of the bot
+    │   ├── dropbot.py
+    │   ├── config.py              # environment variables and constants
+    │   ├── settings.py            # /settings values, validated
+    │   ├── store.py               # settings.json in /config
+    │   ├── migration.py           # imports the 3.x variables
+    │   ├── stats.py               # what is counted for the statistics
+    │   ├── state.py
+    │   ├── basic.py
+    │   ├── fileops.py             # move, rename, delete and search on disk
+    │   ├── folders.py             # which folders the bot can save in
+    │   ├── logger.py
+    │   ├── translations.py
+    │   ├── message_queue.py
+    │   ├── handlers
+    │   │   ├── arrivals.py        # what is done with a download that just arrived
+    │   │   ├── files.py           # the browser, the actions on all and /find
+    │   │   ├── home.py            # the /start menu
+    │   │   ├── inputs.py          # the texts the bot asks for
+    │   │   ├── manage.py          # the card of an item
+    │   │   ├── navigation.py
+    │   │   ├── pages.py           # lists with several pages
+    │   │   ├── picker.py          # the folder picker
+    │   │   ├── settings.py        # the /settings screens
+    │   │   └── trail.py           # where Back goes
+    │   ├── services
+    │   │   ├── donors_service.py
+    │   │   ├── extraction_service.py
+    │   │   └── video_service.py
+    │   ├── utils
+    │   │   ├── buttons.py         # the buttons, their colours and the rows of a list
+    │   │   ├── fast_telethon.py
+    │   │   ├── file_helpers.py
+    │   │   ├── limiter.py
+    │   │   ├── mounts.py
+    │   │   ├── rich_client.py     # sends the messages with their buttons inside
+    │   │   ├── rich_text.py       # from the Markdown of the texts to Telegram's HTML
+    │   │   ├── telegram_helpers.py
+    │   │   └── unfinished.py      # what to clean after stopping halfway
+    │   └── locale
+    │       ├── en.json
+    │       └── es.json
     ├── dev
     │   └── readme_images.sh       # draws the images of this README again
-    ├── tests                      # pytest; see below
-    └── locale
-        ├── en.json
-        └── es.json
+    └── tests                      # pytest; see below
 ```
 
 To start it, run in that folder: `docker compose up -d`
@@ -417,6 +418,6 @@ without installing anything, inside the development image (`docker compose build
 docker run --rm --entrypoint sh -v "$PWD":/src:ro -w /src dropbot-dropbot -c "pip install -q --break-system-packages -r requirements-dev.txt && python3 -m pytest -q -p no:cacheprovider"
 ```
 
-With `--cov=. --cov-report=term-missing` you see what is left uncovered. The
+With `--cov=src --cov-report=term-missing` you see what is left uncovered. The
 fake yt-dlp and wget run from pytest's temporary directory: if `/tmp` is
 mounted `noexec`, give it another one with `--basetemp`.

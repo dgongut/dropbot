@@ -13,8 +13,6 @@ import ast
 import pathlib
 import re
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-
 
 def test_la_plantilla_no_usa_el_indice_sin_condicional(dropbot):
     template = dropbot.ytdlp_output_template(1234567890)

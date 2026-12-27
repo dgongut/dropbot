@@ -16,13 +16,13 @@ import settings
 import stats
 import store
 from button_data import button_data
-from conftest import FORUM_TOPIC, REPO_ROOT, forum_reply_to, shown_text as _plain
+from conftest import FORUM_TOPIC, SRC, forum_reply_to, shown_text as _plain
 from utils import telegram_helpers
 
 ADMIN = 999
 CALLBACK_DATA_LIMIT = 64
 TELEGRAM_TEXT_LIMIT = 4096
-LOCALES = {code: json.loads((REPO_ROOT / "locale" / f"{code}.json").read_text(encoding="utf-8"))
+LOCALES = {code: json.loads((SRC / "locale" / f"{code}.json").read_text(encoding="utf-8"))
            for code in ("es", "en")}
 
 SCREENS = ("main", "lang", "fmt", "send", "vq", "aq", "af", "sb", "plm", "pll", "max",

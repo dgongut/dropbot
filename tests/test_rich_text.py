@@ -6,11 +6,11 @@ import re
 import pytest
 
 from basic import md_code
-from conftest import REPO_ROOT
+from conftest import SRC
 from telegram_html import problems_of
 from utils import rich_text
 
-LOCALES = {code: json.loads((REPO_ROOT / "locale" / f"{code}.json").read_text(encoding="utf-8"))
+LOCALES = {code: json.loads((SRC / "locale" / f"{code}.json").read_text(encoding="utf-8"))
            for code in ("es", "en")}
 
 

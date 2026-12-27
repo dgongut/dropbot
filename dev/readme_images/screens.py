@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, REPO)
+sys.path.insert(0, os.path.join(REPO, "src"))
 os.environ.update({"TELEGRAM_TOKEN": "1:fake", "TELEGRAM_ADMIN": "1", "TELEGRAM_API_ID": "1", "TELEGRAM_API_HASH": "fake"})
 
 from utils import rich_client

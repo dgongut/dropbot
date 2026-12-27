@@ -10,7 +10,6 @@ se usa el de por defecto, que se puede arreglar desde el propio bot.
 import json
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
@@ -18,8 +17,8 @@ import config
 import migration
 import settings
 import store
+from conftest import SRC
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
 
 OLD_VARIABLES = ("LANGUAGE", "PARALLEL_DOWNLOADS", "FAST_CONNECTIONS", "AUTO_DOWNLOAD_FORMAT",
                  "AUTO_SEND", "FFMPEG_HW", "FFMPEG_QUALITY")
@@ -315,7 +314,7 @@ def _run_dropbot(env, tmp_path):
             "runpy.run_path('dropbot.py', run_name='__main__')")
     return subprocess.run(
         [sys.executable, "-c", code, str(tmp_path / "config")],
-        cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=120,
+        cwd=SRC, env=env, capture_output=True, text=True, timeout=120,
     )
 
 
@@ -388,15 +387,15 @@ class TestArranque:
 class TestTraducciones:
     @staticmethod
     def _locales():
-        english = json.loads((REPO_ROOT / "locale" / "en.json").read_text(encoding="utf-8"))
-        spanish = json.loads((REPO_ROOT / "locale" / "es.json").read_text(encoding="utf-8"))
+        english = json.loads((SRC / "locale" / "en.json").read_text(encoding="utf-8"))
+        spanish = json.loads((SRC / "locale" / "es.json").read_text(encoding="utf-8"))
         return english, spanish
 
     def test_las_claves_usadas_existen_en_los_dos_idiomas(self):
         """Si falta una clave, el usuario ve "[MISSING: clave]" en Telegram."""
         import re
 
-        sources = [REPO_ROOT / "dropbot.py", *sorted((REPO_ROOT / "handlers").glob("*.py"))]
+        sources = [SRC / "dropbot.py", *sorted((SRC / "handlers").glob("*.py"))]
         used = set()
         for path in sources:
             used |= set(re.findall(r'get_text\(\s*["\']([a-z0-9_]+)["\']', path.read_text(encoding="utf-8")))

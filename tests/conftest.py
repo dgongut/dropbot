@@ -42,8 +42,8 @@ from telethon.tl.types import (
     InputPeerChannel, Message, MessageReplyHeader, PeerChannel, UpdateBotCallbackQuery,
 )
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT))
+SRC = Path(__file__).resolve().parent.parent / "src"
+sys.path.insert(0, str(SRC))
 
 # --- Punto 1: entorno mínimo -------------------------------------------------
 ADMIN_ID = 999

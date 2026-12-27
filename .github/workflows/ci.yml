@@ -45,7 +45,7 @@ jobs:
       # Sin --exit-zero: aquí solo se miran los errores reales. Los avisos de
       # "may be undefined" que generaban los import * ya no deberían aparecer
       - name: pyflakes
-        run: python -m pyflakes *.py handlers/ services/ utils/ tests/
+        run: python -m pyflakes src/ tests/ dev/
 
       - name: Tests
         run: python -m pytest -q -rs
@@ -89,7 +89,11 @@ jobs:
     needs: [test]
     runs-on: ubuntu-latest
     steps:
+      # A mano, con el Dockerfile de esa versión: el de otra puede no encontrar
+      # el código donde lo espera (hasta la 4.2.0 no estaba en src/)
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.version && format('v{0}', inputs.version) || github.ref }}
 
       - name: Versión a publicar
         id: version

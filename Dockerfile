@@ -73,21 +73,21 @@ RUN apt-get update && \
     cd /opt/bgutil-ytdlp-pot-provider/server && \
     deno install --allow-scripts=npm:canvas --frozen && \
     cd /app && \
-    # Descargar y extraer código
+    # Descargar el código y quedarse con lo que usa el bot: el zip trae también
+    # los tests y las imágenes del README, que pesan más que él
     # Se usa el .zip en lugar del .tar.gz porque GNU tar falla al extraer bajo
     # emulación amd64 (los syscalls de creación de ficheros devuelven ENOSYS)
     wget -q https://github.com/dgongut/dropbot/archive/refs/tags/v${VERSION}.zip -O /tmp/dropbot.zip && \
     unzip -q /tmp/dropbot.zip -d /tmp && \
-    mv /tmp/dropbot-${VERSION}/* /app/ && \
+    mv /tmp/dropbot-${VERSION}/src /tmp/dropbot-${VERSION}/LICENSE /app/ && \
     # Mover archivo de configuración de yt-dlp para habilitar EJS
     # Esto permite que yt-dlp descargue automáticamente los scripts EJS necesarios para YouTube
-    mv /app/yt-dlp.conf /etc/yt-dlp.conf && \
+    mv /tmp/dropbot-${VERSION}/yt-dlp.conf /etc/yt-dlp.conf && \
     # Instalar dependencias de Python antes de limpiar pip
     # En Ubuntu 26.04 con Python 3.14, necesitamos --break-system-packages para pip en contenedores
-    pip3 install --no-cache-dir --break-system-packages -r /app/requirements.txt && \
-    # Limpiar archivos temporales y cache (mantener wget y ca-certificates para descargas HTTPS),
-    # y las imágenes del README con lo que las dibuja, que vienen en el zip y pesan más que el bot
-    rm -rf /tmp/* /app/assets /app/dev && \
+    pip3 install --no-cache-dir --break-system-packages -r /tmp/dropbot-${VERSION}/requirements.txt && \
+    # Limpiar archivos temporales y cache (mantener wget y ca-certificates para descargas HTTPS)
+    rm -rf /tmp/* && \
     apt-get remove -y python3-pip curl unzip && \
     apt-get autoremove -y && \
     apt-get clean && \
@@ -102,7 +102,7 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
 # como el ffmpeg que deja un yt-dlp cancelado, que si no quedarían como zombis.
 # Con -s los sigue recogiendo cuando Docker pone su propio init delante
 # (init: true o --init), y así no avisa en cada arranque de que no es el PID 1
-ENTRYPOINT ["/usr/bin/tini", "-s", "--", "python3", "dropbot.py"]
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "python3", "src/dropbot.py"]
 
 # Cuándo y de qué commit, pasados al construir:
 #   --build-arg BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ) --build-arg VCS_REF=$(git rev-parse HEAD)
